@@ -30,10 +30,8 @@ my $disk_structure = &get_disk_structure($base_device);
 my $disk_blocks =
   ( $disk_structure && $disk_structure->{'total_blocks'} )
   ? $disk_structure->{'total_blocks'}
-  : ( $disk->{'blocks'} || 1000000 );
+  : ( $disk->{'blocks'} || 0 );
 
-# Precompute a scale factor for extent image widths
-my $scale = $extwidth / ( $disk_blocks || 1 );
 &ui_print_header( $disk->{'desc'}, $text{'disk_title'}, "" );
 
 # Debug toggle bar
@@ -260,12 +258,8 @@ if ( $in{'debug'} ) {
     print "</div>";
 }
 
-# Get sector size
-my $sectorsize =
-  $disk_structure->{'sectorsize'} || &get_disk_sectorsize($device) || 512;
-my $sectorsize_text = $sectorsize ? "$sectorsize" : "512";
-
 # Show partitions table
+print disk_extent_style();
 my @links =
   (     "<a href='slice_form.cgi?device=$device_url&amp;new=1'>"
       . $text{'disk_add'}
@@ -289,6 +283,9 @@ if (@$entries) {
         ]
     );
     my $row_number = 1;
+
+    # Keep the extent column wide enough for its bar
+    my @tds = ( ("") x 5, "width=$extwidth" );
     foreach my $entry (@$entries) {
         my @cols = ();
         push( @cols, $row_number++ );
@@ -304,15 +301,8 @@ if (@$entries) {
             push( @cols, "-" );
             push( @cols, "-" );
             push( @cols, "-" );
-            my $ext = "";
-            $ext .= sprintf "<img src='images/gap.gif' height='10' width='%d'>",
-              $scale * ( $entry->{'start'} - 1 );
-            $ext .=
-              sprintf
-"<img src='images/gap.gif' height='10' width='%d' style='background-color: #8f8;'>",
-              $scale * ( $entry->{'size'} );
-            $ext .= sprintf "<img src='images/gap.gif' height='10' width='%d'>",
-              $scale * ( $disk_blocks - $entry->{'start'} - $entry->{'size'} );
+            my $ext = disk_extent( $start, $entry->{'size'},
+                $disk_blocks, 'success' );
             push( @cols, $ext );
             push( @cols, $start );
             push( @cols, $end );
@@ -323,13 +313,8 @@ if (@$entries) {
         }
         else {
             my $part_num = $entry->{'index'};
-            my $ext      = "";
-            $ext .= sprintf "<img src='images/gap.gif' height='10' width='%d'>",
-              $scale * ( $entry->{'start'} - 1 );
-            $ext .= sprintf "<img src='images/use.gif' height='10' width='%d'>",
-              $scale * ( $entry->{'size'} );
-            $ext .= sprintf "<img src='images/gap.gif' height='10' width='%d'>",
-              $scale * ( $disk_blocks - $entry->{'start'} - $entry->{'size'} );
+            my $ext = disk_extent( $entry->{'start'}, $entry->{'size'},
+                $disk_blocks, 'danger' );
             my $url = "edit_slice.cgi?device=$device_url&amp;slice="
               . &urlize($part_num);
             push( @cols, "<a href='$url'>" . &html_escape($part_num) . "</a>" );
@@ -377,7 +362,7 @@ if (@$entries) {
             push( @cols, &html_escape( $usage       || $text{'part_nouse'} ) );
             push( @cols, &html_escape( $role        || '-' ) );
         }
-        print &ui_columns_row( \@cols );
+        print &ui_columns_row( \@cols, \@tds );
     }
     print &ui_columns_end();
 }
@@ -391,16 +376,12 @@ else {
                 $text{'disk_end'},    $text{'disk_use'},
             ]
         );
+        # Keep the extent column wide enough for its bar
+        my @tds = ( ("") x 2, "width=$extwidth" );
         foreach my $s ( @{ $disk->{'slices'} } ) {
             my @cols = ();
-            my $ext  = "";
-            $ext .= sprintf "<img src='images/gap.gif' height='10' width='%d'>",
-              $scale * ( $s->{'startblock'} - 1 );
-            $ext .= sprintf "<img src='images/%s.gif' height='10' width='%d'>",
-              ( $s->{'extended'} ? "ext" : "use" ),
-              $scale * ( $s->{'blocks'} );
-            $ext .= sprintf "<img src='images/gap.gif' height='10' width='%d'>",
-              $scale * ( $disk_blocks - $s->{'startblock'} - $s->{'blocks'} );
+            my $ext = disk_extent( $s->{'startblock'}, $s->{'blocks'},
+                $disk_blocks, $s->{'extended'} ? 'info' : 'danger' );
             my $url = "edit_slice.cgi?device=$device_url&amp;slice="
               . &urlize( $s->{'number'} );
             push( @cols,
@@ -413,7 +394,7 @@ else {
             my @st  = &fdisk::device_status( $s->{'device'} );
             my $use = &fdisk::device_status_link(@st);
             push( @cols, &html_escape( $use || $text{'part_nouse'} ) );
-            print &ui_columns_row( \@cols );
+            print &ui_columns_row( \@cols, \@tds );
         }
         print &ui_columns_end();
     }

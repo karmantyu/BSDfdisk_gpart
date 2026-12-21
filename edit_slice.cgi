@@ -69,7 +69,7 @@ print ui_table_row( $text{'part_device'},
     "<tt>" . html_escape( $slice->{'device'} ) . "</tt>" );
 print ui_table_row( $text{'slice_label'},
     $slice_label ? "<tt>" . html_escape($slice_label) . "</tt>" : "-" );
-my $slice_bytes = bytes_from_blocks( $slice->{'device'}, $slice->{'blocks'} );
+my $slice_bytes = $slice->{'size'};
 print ui_table_row( $text{'slice_ssize'},
     $slice_bytes ? safe_nice_size($slice_bytes) : '-' );
 print ui_table_row( $text{'slice_sstart'}, $slice->{'startblock'} );
@@ -149,6 +149,7 @@ my @links =
       . "</a>" )
   : ();
 if ( @{ $slice->{'parts'} } ) {
+    print disk_extent_style();
     print ui_links_row( \@links ) if @links;
     print ui_columns_start(
         [
@@ -160,27 +161,10 @@ if ( @{ $slice->{'parts'} } ) {
         ]
     );
 
-    # Pre-calculate scaling factor for the partition extent images
-    my $scale = $extwidth / $slice->{'blocks'};
-
+    my @tds = ( ("") x 2, "width=$extwidth" );
     foreach my $p ( @{ $slice->{'parts'} } ) {
-
-        # Create images representing the partition extent
-        my $gap_before = sprintf( "<img src=images/gap.gif height=10 width=%d>",
-            int( $scale * ( $p->{'startblock'} - 1 ) ) );
-        my $img_type = $p->{'extended'} ? "ext" : "use";
-        my $partition_img =
-          sprintf( "<img src=images/%s.gif height=10 width=%d>",
-            $img_type, int( $scale * $p->{'blocks'} ) );
-        my $gap_after = sprintf(
-            "<img src=images/gap.gif height=10 width=%d>",
-            int(
-                $scale * (
-                    $slice->{'blocks'} - $p->{'startblock'} - $p->{'blocks'}
-                )
-            )
-        );
-        my $ext = $gap_before . $partition_img . $gap_after;
+        my $ext = disk_extent( $p->{'startblock'}, $p->{'blocks'},
+            $slice->{'blocks'}, $p->{'extended'} ? 'info' : 'danger' );
 
         # Cache partition device status information
         my @part_status = fdisk::device_status( $p->{'device'} );
@@ -212,7 +196,7 @@ if ( @{ $slice->{'parts'} } ) {
           . $url_slice
           . "&part="
           . &urlize( $p->{'letter'} );
-        my $psz_b = bytes_from_blocks( $p->{'device'}, $p->{'blocks'} );
+        my $psz_b = $p->{'size'};
         print ui_columns_row(
             [
                 "<a href='$url'>" . uc( $p->{'letter'} ) . "</a>",
@@ -225,7 +209,7 @@ if ( @{ $slice->{'parts'} } ) {
                 $stripesize,
                 $use_txt,
                 html_escape($role_txt),
-            ]
+            ], \@tds
         );
     }
     print ui_columns_end();
