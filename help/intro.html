@@ -1,0 +1,25 @@
+<header>Partitions on Local Disks</header>
+
+<p>Select a disk to see its partition table. Check the device name, model,
+size and identifier before making changes.</p>
+
+<dl>
+<dt><b>Disk Layout</b></dt>
+<dd>Small regions are enlarged by default. Use the button to switch to
+proportional sizes. Select a partition to view its details. A free region
+may be an alignment gap.</dd>
+<dt><b>Slices and partitions</b></dt>
+<dd>On GPT disks, a slice is a partition. An MBR slice can contain BSD
+partitions. Choosing a partition type does not format it. Check the detected
+filesystem before reusing space.</dd>
+<dt><b>ZFS</b></dt>
+<dd>Partition size and pool capacity can differ. Check the pool capacity
+after growing a partition. An active pool member is protected against
+deletion. Export takes the entire pool offline and leaves the partition
+intact. Deletion requires separate confirmation.</dd>
+</dl>
+
+<p><b>Back up your data before making changes.</b> A partition table backup
+records the disk layout. It cannot restore overwritten files or ZFS data.</p>
+
+<footer>
