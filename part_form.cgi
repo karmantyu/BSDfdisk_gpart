@@ -7,29 +7,29 @@ no warnings 'redefine';
 no warnings 'uninitialized';
 require './bsdfdisk-lib.pl';
 our ( %in, %text, $module_name );
-&ReadParse();
+read_disk_inputs();
 our $bsdfdisk_reads;
 local $bsdfdisk_reads = {};
 
 # Get the disk and slice
 my @disks = &list_disks_partitions();
 $in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/
-  or &error( $text{'disk_edevice'} || 'Invalid device' );
-$in{'device'} !~ /\.\./  or &error( $text{'disk_edevice'} || 'Invalid device' );
-$in{'slice'}  =~ /^\d+$/ or &error( $text{'slice_egone'} );
+  or disk_error( $text{'disk_edevice'} || 'Invalid device' );
+$in{'device'} !~ /\.\./  or disk_error( $text{'disk_edevice'} || 'Invalid device' );
+$in{'slice'}  =~ /^\d+$/ or disk_error( $text{'slice_egone'} );
 my ($disk) = grep { $_->{'device'} eq $in{'device'} } @disks;
-$disk || &error( $text{'disk_egone'} );
+$disk || disk_error( $text{'disk_egone'} );
 my ($slice) = grep { $_->{'number'} eq $in{'slice'} } @{ $disk->{'slices'} };
-$slice || &error( $text{'slice_egone'} );
+$slice || disk_error( $text{'slice_egone'} );
 
-can_initialize_slice( $disk, $slice ) or &error( $text{'npart_escheme'} );
+can_initialize_slice( $disk, $slice ) or disk_error( $text{'npart_escheme'} );
 my $new = new_partition_defaults($disk, $slice, $in{'start'}, $in{'end'})
-  or &error( $text{'npart_enospace'} );
+  or disk_error( $text{'npart_enospace'} );
 my ($l, $start, $end) = @$new{qw(letter start end)};
 $start = aligned_start($start,$end,$disk->{'sectorsize'},$slice->{'startblock'})
   unless defined $in{'start'};
 
-&ui_print_header( $slice->{'desc'}, $text{'npart_title'}, "" );
+&ui_print_header( html_escape($slice->{'desc'}), $text{'npart_title'}, "", "intro");
 
 print &ui_form_start( "create_part.cgi", "post" );
 print &ui_hidden( "device", $in{'device'} );
@@ -79,7 +79,7 @@ if ( @{ $slice->{'parts'} || [] } ) {
         my @stp   = fdisk::device_status( $p->{'device'} );
         my $usep =
              $zfs->{ $p->{'device'} }
-          || fdisk::device_status_link(@stp)
+          || $stp[0]
           || $text{'part_nouse'};
         my $rolep = get_partition_role($p, $zfs, $disk->{'mounts'});
         my $pb    = $p->{'size'};

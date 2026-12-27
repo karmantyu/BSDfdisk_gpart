@@ -5,7 +5,7 @@ use warnings;
 # Load required libraries
 require "./bsdfdisk-lib.pl";
 our ( %in, %text, $module_name );
-ReadParse();
+read_disk_inputs();
 our $bsdfdisk_reads;
 local $bsdfdisk_reads = {};
 
@@ -19,10 +19,10 @@ my $url_part    = &urlize($part_letter);
 
 # Get the disk and slice using first() to stop at the first matching element
 my @disks = list_disks_partitions();
-$in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ or error( $text{'disk_edevice'} );
-$in{'device'} !~ /\.\./                or error( $text{'disk_edevice'} );
-$in{'slice'}  =~ /^\d+$/               or error( $text{'slice_egone'} );
-$in{'part'}   =~ /^[a-z]$/             or error( $text{'part_egone'} );
+$in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ or disk_error( $text{'disk_edevice'} );
+$in{'device'} !~ /\.\./                or disk_error( $text{'disk_edevice'} );
+$in{'slice'}  =~ /^\d+$/               or disk_error( $text{'slice_egone'} );
+$in{'part'}   =~ /^[a-z]$/             or disk_error( $text{'part_egone'} );
 my $disk;
 foreach my $d (@disks) {
     if ( $d->{'device'} eq $device ) {
@@ -30,7 +30,7 @@ foreach my $d (@disks) {
         last;
     }
 }
-$disk or error( $text{'disk_egone'} );
+$disk or disk_error( $text{'disk_egone'} );
 my $slice;
 foreach my $s ( @{ $disk->{'slices'} } ) {
     if ( $s->{'number'} eq $slice_num ) {
@@ -38,13 +38,13 @@ foreach my $s ( @{ $disk->{'slices'} } ) {
         last;
     }
 }
-$slice or error( $text{'slice_egone'} );
+$slice or disk_error( $text{'slice_egone'} );
 my $part;
 foreach my $p ( @{ $slice->{'parts'} } ) {
     if ( $p->{'letter'} eq $part_letter ) { $part = $p; last; }
 }
-$part or error( $text{'part_egone'} );
-ui_print_header( $part->{'desc'}, $text{'part_title'}, "" );
+$part or disk_error( $text{'part_egone'} );
+ui_print_header( html_escape($part->{'desc'}), $text{'part_title'}, "", "intro");
 
 # Check if this is a boot partition
 my $is_boot = is_boot_partition($part, $disk->{'mounts'});
@@ -58,7 +58,7 @@ my @st       = fdisk::device_status( $part->{'device'} );
 
 # calculate $use from either ZFS info or from a status link
 my $device_path = $part->{'device'};
-my $use         = $zfs_info->{$device_path} || fdisk::device_status_link(@st);
+my $use         = $zfs_info->{$device_path} ? html_escape($zfs_info->{$device_path}) : disk_status_link(@st);
 my $canedit     = ( disk_access('partitions') && !@st && !$zfs_info->{$device_path} && !$is_boot
   && !$part->{'used'} && !$disk->{'corrupt'} && !$slice->{'corrupt'} );
 
@@ -85,7 +85,7 @@ my $stripesize =
   ( $disk_geom && $disk_geom->{'stripesize'} )
   ? $disk_geom->{'stripesize'}
   : '-';
-print ui_table_row( $text{'disk_stripesize'}, $stripesize );
+print ui_table_row( $text{'disk_stripesize'}, html_escape($stripesize) );
 
 if ($canedit) {
 
@@ -99,7 +99,7 @@ if ($canedit) {
     );
 }
 else {
-    print ui_table_row( $text{'part_type'}, get_format_type($part) );
+    print ui_table_row( $text{'part_type'}, html_escape(get_format_type($part)) );
 }
 my $use_text = (
     ( !@st && !$zfs_info->{ $part->{'device'} } ) ? $text{'part_nouse'}
@@ -137,7 +137,7 @@ if ( @{ $slice->{'parts'} || [] } ) {
         my @stp   = fdisk::device_status( $p->{'device'} );
         my $usep =
              $zfs_info->{ $p->{'device'} }
-          || fdisk::device_status_link(@stp)
+          || $stp[0]
           || $text{'part_nouse'};
         my $rolep = get_partition_role($p, $zfs_info, $disk->{'mounts'});
         my $pb2   = $p->{'size'};
@@ -148,7 +148,7 @@ if ( @{ $slice->{'parts'} || [] } ) {
                 $p->{'startblock'},
                 $p->{'startblock'} + $p->{'blocks'} - 1,
                 ( $pb2 ? safe_nice_size($pb2) : '-' ),
-                $usep,
+                html_escape($usep),
                 &html_escape($rolep)
             ]
         );

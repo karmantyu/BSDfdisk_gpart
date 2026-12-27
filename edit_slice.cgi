@@ -5,7 +5,7 @@ no warnings 'redefine';
 no warnings 'uninitialized';
 require './bsdfdisk-lib.pl';
 our ( %in, %text, $module_name );
-ReadParse();
+read_disk_inputs();
 our $bsdfdisk_reads;
 local $bsdfdisk_reads = {};
 my $extwidth = 300;
@@ -14,17 +14,17 @@ my $extwidth = 300;
 my @disks = list_disks_partitions();
 
 # Validate input parameters to prevent command injection
-$in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ or error( $text{'disk_edevice'} );
-$in{'device'} !~ /\.\./                or error( $text{'disk_edevice'} );
-$in{'slice'}  =~ /^\d+$/               or error( $text{'slice_egone'} );
+$in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ or disk_error( $text{'disk_edevice'} );
+$in{'device'} !~ /\.\./                or disk_error( $text{'disk_edevice'} );
+$in{'slice'}  =~ /^\d+$/               or disk_error( $text{'slice_egone'} );
 my ($disk) = grep { $_->{'device'} eq $in{'device'} } @disks
-  or error( $text{'disk_egone'} );
+  or disk_error( $text{'disk_egone'} );
 my ($slice) = grep { $_->{'number'} eq $in{'slice'} } @{ $disk->{'slices'} }
-  or error( $text{'slice_egone'} );
+  or disk_error( $text{'slice_egone'} );
 
 my $url_device = &urlize( $in{'device'} );
 my $url_slice  = &urlize( $in{'slice'} );
-ui_print_header( $slice->{'desc'}, $text{'slice_title'}, "" );
+ui_print_header( html_escape($slice->{'desc'}), $text{'slice_title'}, "", "intro");
 
 # Show slice details
 my ( $zfs_pools, $zfs_devices ) = build_zfs_devices_cache();
@@ -34,8 +34,8 @@ my $zfs_info = get_all_zfs_info($zfs_devices);
 my @slice_status = fdisk::device_status( $slice->{'device'} );
 my $slice_use =
     $zfs_info->{ $slice->{'device'} }
-  ? $zfs_info->{ $slice->{'device'} }
-  : fdisk::device_status_link(@slice_status);
+  ? html_escape($zfs_info->{ $slice->{'device'} })
+  : disk_status_link(@slice_status);
 my $may_partition = disk_access('partitions');
 my $member = $zfs_devices->{$slice->{device}};
 my $uncertain = $member && $member->{ambiguous};
@@ -66,7 +66,7 @@ print ui_alert_box( $text{'slice_bootdesc'}, 'info' ) if $is_boot;
 my $is_gpt = is_using_gpart() && ($disk_structure->{'scheme'} // '') eq 'GPT';
 my $candidate = $is_gpt && $canedit ? zfs_pool_candidate($disk,$slice) : undef;
 if ($candidate && $candidate->{action} eq 'import') {
-    $slice_use = text('pool_on_disk', $candidate->{name});
+    $slice_use = html_escape(text('pool_on_disk', $candidate->{name}));
 }
 # Explain the unavailable action next to the label. The save handler still
 # checks the live device independently of these display-time checks.
@@ -166,7 +166,7 @@ if ( is_using_gpart() ) {
         print ui_table_row($text{fs_detected},html_escape(filesystem_name(filesystem_signature($slice->{device}))));
     }
     elsif ($is_gpt && $slice->{'type'} =~ /\A(?:freebsd-ufs|freebsd-zfs|linux-data|ms-basic-data)\z/) {
-        my ($fs, $display) = $uncertain ? ('',$text{zfs_ambiguous}) : gpt_filesystem_display($slice, $zfs_info->{$slice->{'device'}});
+        my ($fs, $display) = $uncertain ? ('',$text{zfs_ambiguous}) : gpt_filesystem_display($slice, $zfs_info->{$slice->{'device'}}, $disk);
         print ui_table_row($text{'fs_detected'}, html_escape($display)
           . ($fs && !filesystem_matches_type($slice->{type},$fs) ? "<br><strong>$text{'fs_mismatch'}</strong>" : ''));
     }
@@ -241,7 +241,7 @@ if ( @{ $slice->{'parts'} } ) {
         # Cache partition device status information
         my @part_status = fdisk::device_status( $p->{'device'} );
         my $part_use    = $zfs_info->{ $p->{'device'} }
-          || fdisk::device_status_link(@part_status);
+          || $part_status[0];
 
         # Classify format/use/role via library helper
         my ( $fmt, $use_txt, $role_txt ) = classify_partition_row(
@@ -271,8 +271,8 @@ if ( @{ $slice->{'parts'} } ) {
                 ( $psz_b ? safe_nice_size($psz_b) : '-' ),
                 $p->{'startblock'},
                 $p->{'startblock'} + $p->{'blocks'} - 1,
-                $stripesize,
-                $use_txt,
+                html_escape($stripesize),
+                html_escape($use_txt),
                 html_escape($role_txt),
             ], \@tds
         );
@@ -307,7 +307,7 @@ if ($active_pool) {
 my ($exportable, $export_reason);
 if ($plan) {
     if ($slice->{'type'} eq 'freebsd-zfs') {
-        my (undef,$after) = adjacent_space($disk,$slice);
+        my ($before,$after) = adjacent_space($disk,$slice);
         my $importable = $candidate && $candidate->{action} eq 'import';
         my $resizable = $after && $online && zfs_partition_pool($disk,$slice,$plan,$online);
         if ($online) {
@@ -322,6 +322,9 @@ if ($plan) {
             print expansion_button('zfs', $hiddens) if $may_partition && ($online->{extra} > 0 || $retry);
         }
         elsif ($candidate) {
+            if (!$importable && growth_target($disk,$slice,undef,undef,$candidate)) {
+                print disk_action('resize.cgi',$text{pool_resize},$text{pool_grow_empty},$hiddens);
+            }
             print disk_action('pool.cgi',
               $importable ? $text{'pool_import'} : $text{'pool_create'},
               $importable ? html_escape(text('pool_found', @$candidate{qw(name id host)}))
@@ -329,10 +332,12 @@ if ($plan) {
               $hiddens . ui_hidden('operation',$candidate->{action}));
         }
         elsif ($zfs_info->{$slice->{device}}) {
-            print '<p role="alert">',html_escape($text{pool_capacity_unknown}),'</p>';
+            print disk_result(0,$text{pool_capacity_unknown});
         }
-        if ($may_partition && !$resizable && ($importable || $online || $zfs_info->{$slice->{device}})) {
+        if ($may_partition && !$resizable && ($importable || $online || $zfs_info->{$slice->{device}}
+                || ($candidate && $before && !$after))) {
             my $reason = $member && ($member->{path} // '') =~ m{^/dev/label/} ? $text{pool_geom_label}
+                       : !$after && $before ? $text{pool_resize_before}
                        : !$after ? $text{pool_resize_space}
                        : $importable ? $text{pool_resize_import}
                        : ($plan->{resize_error} || $text{pool_resize_check});

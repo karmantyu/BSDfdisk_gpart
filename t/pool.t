@@ -65,11 +65,13 @@ my $efi_disk='ada0';
 my $asize=31265914880;
 my $live_guid='17621888921729210186';
 my $live_path=$dev;
+my $autoexpand = 'off';
 sub backquote_command {
     my ($c)=@_;
     $?=0;
     return '' if $c eq 'zpool get bootfs 2>/dev/null' || $c eq 'zpool status 2>/dev/null';
     return "$name\n" if $c eq "zpool get -H -o value bootfs $name 2>/dev/null";
+    return "$autoexpand\n" if $c eq "zpool get -H -o value autoexpand $name 2>/dev/null";
     return "$root / zfs rw 0 0\n$boot_mounts" if $c eq 'mount -p 2>/dev/null';
     return "gpt/efiboot0 N/A $efi_disk"."p1\n" if $c eq 'glabel status -s 2>/dev/null';
     if ($c eq "zdb -l $dev 2>/dev/null") {
@@ -157,8 +159,16 @@ like(request('pool',%apply),qr/\Q$text{pool_imported}\E/,'verify import');
     $efi_disk='ada0';
     like(request('resize',xnavigation=>1),qr/pool_boot_warn USBpoolom zroot/,'external bootfs warning and growth form');
 }
-like(request('resize',%hidden,mode=>'max'),qr/121075672|121077719/,'maximum size');
-my %grow=(%hidden,confirm=>1);
+like(request('resize',%hidden,mode=>'max'),qr/ZFS autoexpand = off.*121075672.*pool_manual_ack USBpoolom/s,'maximum size and separate expansion advice');
+my %grow=(%hidden,confirm=>1,ack=>1,confirm_device=>$dev);
+$autoexpand='on';
+like(request('resize',%grow),qr/\Q$text{grow_changed}\E/,'changed autoexpand setting needs a fresh review');
+like(request('resize'),qr/ZFS autoexpand = on/,'show automatic pool expansion');
+$autoexpand='';
+like(request('resize'),qr/ZFS autoexpand = Unknown/,'do not infer the autoexpand setting');
+$autoexpand='off';
+like(request('resize',%grow,ack=>0),qr/\Q$text{table_confirm_error}\E/,'live resize needs acknowledgement');
+like(request('resize',%grow,confirm_device=>'/dev/da11'),qr/\Q$text{table_confirm_error}\E/,'live resize needs exact path');
 $efi_disk='ada1';
 like(request('resize',%grow),qr/\Q$text{grow_changed}\E/,'EFI alias changed after preview');
 is(scalar @writes,1,'no partition writes after changed mapping');
@@ -203,7 +213,10 @@ like($grown,qr/pool_capacity_pending 30720000000 bytes.*expand\.cgi/s,'pending e
     local $ENV{REQUEST_METHOD}='GET';
     like(request('expand',xnavigation=>1),qr/USBpoolom/,'GET opens separate expansion check');
 }
-my $expanded = request('expand',%hidden,confirm=>1);
+my %expand=(%hidden,confirm=>1,ack=>1,confirm_device=>$dev);
+like(request('expand',%expand,confirm_device=>''),qr/\Q$text{table_confirm_error}\E/,'pool expansion requires independent confirmation');
+is(scalar @writes,2,'no pool write until verified confirmation');
+my $expanded = request('expand',%expand);
 like($expanded,qr/Verified new capacity/,'pool grown');
 like($expanded,qr/pool_capacity_grew 31000000000 bytes 30720000000 bytes/,'verified pool growth reports the difference');
 {
@@ -218,7 +231,7 @@ is(scalar @writes,3,'import, resize and expand only');
     $extra='-';
     my $preview=request('expand');
     like($preview,qr{EXPANDSZ.*zpool online -e USBpoolom /dev/da11p1}s,'offer separate, verified expansion attempt');
-    my %retry=(%hidden,confirm=>1);
+    my %retry=(%hidden,confirm=>1,ack=>1,confirm_device=>$dev);
     $asize=61981000000;
     unlike(request('expand'),qr/online -e/,'ignore metadata overhead alone');
     like(request('expand',%retry),qr/\Q$text{expand_changed}\E/,'reject stale label size');
@@ -387,11 +400,33 @@ ZDB
 }
 $active=0; $blank=1;
 {
+    local $disk->{free} = [[61077720,121077720]];
+    local $slice->{blocks} = 61075672;
+    like(request('resize'),qr/\Q$text{pool_grow_empty}\E/,'resize before pool creation');
+    my $preview = request('resize',%hidden,mode=>'max');
+    like($preview,qr/grow_empty_ack \Q$dev\E/,'confirm the target size on a new partition');
+    unlike($preview,qr/confirm_device|UFS/,'no typed path or UFS advice for a new ZFS partition');
+    my %new = (%hidden,confirm=>1,ack=>1);
+    like(request('resize',%new,ack=>0),qr/\Q$text{grow_request}\E/,'require explicit approval even without pool');
+    {
+        local *main::backup_partition_tables = sub { $blank=0; return undef };
+        like(request('resize',%new),qr/\Q$text{grow_changed}\E/,'pool label appearing during backup blocks growth');
+        $blank=1;
+    }
+    is(scalar @writes,3,'no writes on stale preview or missing acknowledgement');
+    like(request('resize',%new),qr/\Q$text{pool_grow_done}\E/,'grow the idle ZFS partition');
+    is(pop(@writes),'gpart resize -i 1 -s 121075672 da11 2>&1','only the GPT boundary was changed');
+}
+{
     local $ENV{REQUEST_METHOD}='GET';
     like(request('pool',operation=>'create',xnavigation=>1),qr/poolname/,'GET opens new pool form');
 }
-like(request('pool',%hidden,poolname=>'TestUSB'),qr/dry run/,'preview new pool');
-like(request('pool',%hidden,confirm_device=>$dev,confirm=>1),qr/\Q$text{pool_created}\E/,'verify creation');
+my $new_pool = request('pool',%hidden,poolname=>'TestUSB');
+like($new_pool,qr/dry run.*pool_create_ack \Q$dev\E/s,'preview new pool and acknowledge target');
+unlike($new_pool,qr/confirm_device|Existing data may be lost/,'no typed path on a verified create candidate');
+my %create = %hidden;
+like(request('pool',%create),qr/\Q$text{format_first_error}\E/,'no implicit create');
+like(request('pool',%create,confirm=>1),qr/\Q$text{pool_created}\E/,'verify creation');
 is(scalar @writes,4,'one additional create');
 {
     local *main::get_zfs_device_info=sub { +{pool=>'USBpoolom'} };
@@ -506,12 +541,15 @@ is(scalar @writes,4,'one additional create');
     local *main::redirect=sub { print "redirect $_[0]" };
     local *main::ui_print_footer=sub { print "footer $_[0]" };
     local $slice->{parts}=[{letter=>'a',device=>$dev.'a'}];
-    my $fail;
+    my ($fail, $props);
+    my @commands;
     local *main::backquote_command=sub {
         my $cmd=shift;
         die 'unlocked creation' unless $locked;
+        push @commands, $cmd;
         $?=0;
         return "USBpoolom\t123\tONLINE\toff\n" if $cmd =~ /^zpool list /;
+        return $props if defined $props && $cmd =~ /^zfs get -H -o property,value acltype,canmount,mounted,mountpoint /;
         die $cmd unless $cmd =~ /^(zfs create |zfs get )/;
         $?=$fail && index($cmd,$fail)==0 ? 256 : 0;
         return $? ? 'test error' : '';
@@ -534,10 +572,70 @@ is(scalar @writes,4,'one additional create');
         unlike($page,qr/redirect/,"no redirect on $mode failure");
     }
     $fail='zfs get ';
+    my %base=(parent=>'USBpoolom',pool_guid=>'123');
+    @commands=();
+    for my $bad ('relative','/','/mnt/../path','/mnt//bad') {
+        like(request('zfs_create',%base,zfs=>'ok',mountpoint=>$bad),qr/\Q$text{newfs_zfs_badmount}\E/,"reject mount path $bad");
+    }
+    like(request('zfs_create',%base,zfs=>'..'),qr/\Q$text{newfs_zfs_badname}\E/,'reject invalid dataset leaf');
+    like(request('zvol_create',%base,zvol=>'ok',size=>'0'),qr/\Q$text{newfs_zvol_badsize}\E/,'reject empty volume');
+    like(request('zvol_create',%base,zvol=>'ok',size=>'1G',sparse=>2),qr/\Q$text{disk_bad_input}\E/,'reject invalid sparse flag');
+    like(request('zvol_create',%base,zvol=>'ok',size=>'1G',sparse=>1,refreservation=>'2G'),qr/\Q$text{newfs_zvol_badrefres}\E/,'reject excess reservation');
+    ok(!grep(/^zfs create /,@commands),'invalid inputs never execute zfs create');
+    is(''.zvol_bytes('1.5G'),'1610612736','compare fractional sizes in bytes');
     my %acl=(zfs=>'sample',add_inherit=>1,parent=>'USBpoolom',pool_guid=>'123');
     like(request('zfs_create',%acl),qr/\Q$text{newfs_zfs_acl_failed}\E/,'distinguish ACL failure after creation');
+    $fail='';
+    for my $case (['none','on','nfsv4'], ['legacy','on','nfsv4'],
+            ['/mnt/data','off','nfsv4'], ['/mnt/data','noauto','nfsv4'],
+            ['/mnt/data','on','posix']) {
+        my ($mp, $auto, $type) = @$case;
+        $props="acltype\t$type\ncanmount\t$auto\nmounted\tno\nmountpoint\t$mp\n";
+        @commands=();
+        my $page=request('zfs_create',%acl);
+        like($page,qr/newfs_zfs_acl_skipped USBpoolom\/sample.*footer/s,"explain skipped flags for @$case");
+        unlike($page,qr/\Q$text{newfs_zfs_acl_failed}\E/,'intentional skip is not a failure');
+        is_deeply([map { /^(\S+ \S+)/ } @commands], ['zpool list','zfs create','zfs get'],
+            'no implicit mount, ACL write or second create');
+    }
+    @commands=();
+    like(request('zfs_create',%acl,add_inherit=>0),qr/^redirect /,'normal unmounted creation returns to list');
+    is(scalar @commands,2,'no ACL probe when flags unchecked');
+    $props="acltype\tnfsv4\ncanmount\ton\nmounted\tno\nmountpoint\t/mnt/data\n";
+    like(request('zfs_create',%acl),qr/\Q$text{acl_mount}\E/,'report unexpected failure to mount');
+    $props="acltype\tnfsv4\nmountpoint\tnone\n";
+    like(request('zfs_create',%acl),qr/\Q$text{acl_probe}\E/,'incomplete properties are not a valid skip');
+    $props="acltype\tnfsv4\ncanmount\ton\nmounted\tyes\nmountpoint\t/mnt/data\n";
     local *main::has_command=sub { $_[0] eq 'zfs' };
     like(request('zfs_create',%acl),qr/\Q$text{ds_acl_missing}\E/,'missing tools cannot silently skip ACL');
+}
+{
+    # Render the create tab for a pool created with zpool create -m none.
+    my ($mp, $type, $checked, $disabled, $hint) = ('none','nfsv4');
+    local *main::get_zfs_device_info=sub { +{pool=>'aztaa'} };
+    local *main::backquote_command=sub {
+        $?=0;
+        return "aztaa\t636K\t4G\t96K\t$mp\t$type\n" if $_[0] =~ /^zfs list -H -o name,used,avail,refer,mountpoint,acltype aztaa /;
+        return '' if $_[0] =~ /^zfs list -H -r /;
+        return "aztaa\t123\tONLINE\toff\n" if $_[0] =~ /^zpool list /;
+        die $_[0];
+    };
+    local *main::ui_columns_start = local *main::ui_columns_row = local *main::ui_columns_end = sub { '' };
+    local *main::ui_tabs_start = local *main::ui_tabs_start_tab = local *main::ui_tabs_end_tab = local *main::ui_tabs_end = sub { '' };
+    local *main::ui_textbox = local *main::ui_filebox = local *main::ui_yesno_radio = sub { '' };
+    local *main::ui_checkbox=sub { ($checked,$disabled)=@_[3,5]; return '' };
+    local *main::ui_table_row=sub { $hint=$_[1] if $_[0] eq $text{newfs_zfs_mountpoint}; return '' };
+    local *main::ui_print_footer=sub { die "rendered\n" }; # stop before CGI exit
+    for my $case (['none','nfsv4','on','nfsv4',0], ['legacy','nfsv4','on','nfsv4',0],
+        ['/aztaa','nfsv4','on','nfsv4',1], ['/aztaa','nfsv4','off','nfsv4',0],
+        ['/aztaa','nfsv4','noauto','nfsv4',0], ['/aztaa','nfsv4','on','posixacl',0],
+        ['/aztaa','posix','on','default',0], ['/aztaa','nfsv4','on','default',1]) {
+        ($mp,$type,my $auto,my $acl,my $enabled)=@$case;
+        is(request('newfs_form',canmount=>$auto,acltype=>$acl),"rendered\n","create form for @$case");
+        is($checked ? 1 : 0,$enabled,'only check flags when applicable');
+        is($disabled ? 0 : 1,$enabled,'disable unavailable flags');
+        like($hint,qr/newfs_zfs_mount_inactive $mp/,'explain inheritance') if $mp !~ m{^/};
+    }
 }
 {
     local *main::has_command=sub {1};
@@ -546,7 +644,7 @@ is(scalar @writes,4,'one additional create');
     my @writes;
     local *main::backquote_command=sub {
         $?=0;
-        return "acltype\tnfsv4\nmounted\t$mounted\nmountpoint\t/hopp/one\n" if $_[0] =~ /^zfs get /;
+        return "acltype\tnfsv4\ncanmount\ton\nmounted\t$mounted\nmountpoint\t/hopp/one\n" if $_[0] =~ /^zfs get /;
         return "hopp/one  /hopp/one\n" if $_[0] =~ /^zfs mount /;
         return $acl if $_[0] =~ /^getfacl /;
         push @writes,$_[0];

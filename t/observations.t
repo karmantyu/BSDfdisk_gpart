@@ -9,7 +9,8 @@ while (<$lang>) { $text{$1}=$2 if /^(\w+)=(.*)/ }
 close $lang;
 sub init_config {}
 sub foreign_require { die 'unexpected module' unless $_[0] =~ /^(fdisk|mount)$/ }
-sub has_command { $_[0] =~ /^(zpool|glabel)$/ }
+sub has_command { $_[0] =~ /^(zpool|glabel|zfs)$/ }
+sub quote_path { $_[0] }
 sub html_escape { my $s=shift; $s =~ s/</&lt;/g; $s }
 sub quote_escape { $_[0] }
 sub urlize { my $s=shift; $s =~ s{/}{%2F}g; $s }
@@ -18,9 +19,15 @@ sub ui_alert_box { $_[0] }
 sub error { die "$_[0]\n" }
 my $path='label/ES5';
 my $extra='';
+my $datasets="ESTANK\tfilesystem\nESTANK/a\tfilesystem\nESTANK/a/b\tfilesystem\nESTANK/a/disk\tvolume\n";
+my $queries=0;
 sub backquote_command {
     my ($cmd)=@_;
     $?=0;
+    if ($cmd eq 'zfs list -H -r -t filesystem,volume -o name,type ESTANK 2>/dev/null') {
+        $queries++;
+        return $datasets;
+    }
     return "gpt/ES5BOOT N/A da3p1\n label/ES5boot N/A da3p1\n  label/ES5 N/A da3p2\ngpt/ES1 N/A da0p2\n$extra"
         if $cmd eq 'glabel status -s 2>/dev/null';
     die $cmd unless $cmd eq 'zpool status 2>/dev/null';
@@ -64,11 +71,32 @@ for my $alias ('label/ES5','/dev/label/ES5','da3p2','/dev/da3p2') {
     is(get_all_zfs_info($devices)->{$device},'ESTANK (data)','protect partition');
     is(get_zfs_device_info({device=>$device})->{pool},'ESTANK','dataset list uses exact resolved device');
     my $html=zfs_member_summary('/dev/da3',$device,$member);
-    is(scalar(()=$html=~m{<th scope="row">}g),6,'six distinct label and value rows');
+    is(scalar(()=$html=~m{<th scope="row">}g),8,'eight distinct label and value rows');
+    like($html,qr{Filesystems</th><td>2</td>.*Volumes \(zvols\)</th><td>1</td>}s,
+        'count nested filesystems and volumes separately, excluding the pool root');
     is(scalar(()=$html=~m{<table>}g),2,'status and error counts grouped separately');
     like($html,qr{raidz2-0.*Checksum errors.*ui_fg_danger[^>]*>2.*Paused.*&lt;test>.*value="3.50"}s,'state, counters, paused scan and escaped text');
     unlike($html,qr/zfsmanager/,'standalone Webmin');
     like($html,qr{label/ES5 .*da3p2 .*da3<},'provider chain') if $alias =~ /label/;
+}
+{
+    local $main::bsdfdisk_reads={};
+    my $before=$queries;
+    $datasets="ESTANK\tfilesystem\n";
+    is_deeply([zfs_dataset_counts('ESTANK')],[0,0],'empty pool has no child datasets');
+    is_deeply([zfs_dataset_counts('ESTANK')],[0,0],'same pool on another device');
+    is($queries,$before+1,'one read per pool per page');
+}
+for my $invalid ('', "ESTANK/a\tfilesystem\n", "ESTANK\tfilesystem\nother/a\tvolume\n",
+                 "ESTANK\tfilesystem\nESTANK/a\tunexpected\n") {
+    $datasets=$invalid;
+    is_deeply([zfs_dataset_counts('ESTANK')],[],'incomplete or inconsistent list gives unknown counts');
+}
+{
+    local *main::backquote_command=sub { $?=256; return "ESTANK\tfilesystem\n" };
+    my $html=zfs_member_summary('/dev/da3',$device,{pool=>'ESTANK',health=>'ONLINE'});
+    like($html,qr{ONLINE.*Filesystems</th><td>Unknown.*Volumes \(zvols\)</th><td>Unknown}s,
+        'failed listing preserves pool status without misleading zero counts');
 }
 $path='label/ES5';
 $extra="label/ES5 N/A da9p2\n";

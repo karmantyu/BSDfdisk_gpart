@@ -7,30 +7,30 @@ no warnings 'redefine';
 no warnings 'uninitialized';
 require './bsdfdisk-lib.pl';
 our ( %in, %text, $module_name );
-&ReadParse();
+read_disk_inputs();
 begin_disk_write() if $in{'confirm'};
 
 # Get the disk and slice
 my @disks = &list_disks_partitions();
 $in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/
-  or &error( $text{'disk_edevice'} || 'Invalid device' );
-$in{'device'} !~ /\.\./  or &error( $text{'disk_edevice'} || 'Invalid device' );
-$in{'slice'}  =~ /^\d+$/ or &error( $text{'slice_egone'} );
+  or disk_error( $text{'disk_edevice'} || 'Invalid device' );
+$in{'device'} !~ /\.\./  or disk_error( $text{'disk_edevice'} || 'Invalid device' );
+$in{'slice'}  =~ /^\d+$/ or disk_error( $text{'slice_egone'} );
 my ($disk) = grep { $_->{'device'} eq $in{'device'} } @disks;
-$disk || &error( $text{'disk_egone'} );
+$disk || disk_error( $text{'disk_egone'} );
 my ($slice) = grep { $_->{'number'} eq $in{'slice'} } @{ $disk->{'slices'} };
-$slice || &error( $text{'slice_egone'} );
+$slice || disk_error( $text{'slice_egone'} );
 my $clear = ($in{clear_bsd} // '') eq '1';
 my $nested = is_using_gpart() && ($slice->{scheme} // '') eq 'BSD';
-error($text{table_changed}) if $clear && !$nested;
+disk_error($text{table_changed}) if $clear && !$nested;
 my $title = $clear ? $text{nested_clear} : $text{dslice_title};
-error($text{delete_path_error}) if $in{confirm}
+disk_error($text{delete_path_error}) if $in{confirm}
     && (!length($slice->{device} // '') || ($in{confirm_device} // '') ne $slice->{device});
 
 my $guard = $in{'confirm'} ? undef : partition_write_error($disk, $slice);
-error($guard) if $guard;
+disk_error($guard) if $guard;
 my $identity = ($clear ? 'BSD:' : '').partition_identity($slice);
-&ui_print_header( $slice->{'desc'}, $title, "" );
+&ui_print_header( html_escape($slice->{'desc'}), $title, "", "intro");
 
 if ( $in{'confirm'} ) {
 
@@ -38,14 +38,14 @@ if ( $in{'confirm'} ) {
     print ($clear ? html_escape($title) : text('dslice_deleting',html_escape($slice->{device})));
     print "<p>\n";
     my $review = $in{identity} // '';
-    error($text{table_changed}) if $clear && $review !~ s/^BSD://;
+    disk_error($text{table_changed}) if $clear && $review !~ s/^BSD://;
     my $err = &delete_slice( $disk, $slice, $review, $clear );
     end_disk_write();
     if ($err) {
-        print &text( 'dslice_failed', &html_escape($err) ), "<p>\n";
+        print disk_result(0,text('dslice_failed',$err));
     }
     else {
-        print $text{'dslice_done'}, "<p>\n";
+        print disk_result(1,$text{dslice_done});
         &webmin_log( $clear ? 'clear_bsd' : 'delete', "slice", $slice->{'device'}, $slice );
     }
 }

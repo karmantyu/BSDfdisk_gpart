@@ -5,7 +5,7 @@ use warnings;
 use Digest::SHA qw(sha256_hex);
 require './bsdfdisk-lib.pl';
 our (%in,%text,$module_config_directory);
-ReadParse();
+read_disk_inputs();
 error_setup($text{pkg_title});
 require_disk_access('install_tools');
 local $ENV{LC_ALL} = 'C';
@@ -16,27 +16,27 @@ my $stage = $in{stage} // '';
 ($ENV{REQUEST_METHOD} // '') eq 'POST' && is_using_gpart()
     && $stage =~ /\A(?:apply)?\z/ && !exists $in{part}
     && $device =~ m{\A/dev/(?:ada|ad|da|amrd|nvd|vtbd|nda)[0-9]+\z}
-    && $index =~ /\A[1-9][0-9]*\z/ or error($text{data_invalid});
+    && $index =~ /\A[1-9][0-9]*\z/ or disk_error($text{data_invalid});
 my $apply = $stage eq 'apply';
 my $client = '/usr/local/sbin/pkg';  # Avoid the FreeBSD bootstrap stub.
-has_command($client) or error($text{pkg_missing});
+has_command($client) or disk_error($text{pkg_missing});
 my $lock = "$module_config_directory/install_tool";
 if ($apply) {
-    ($in{ack} // '') eq '1' or error($text{pkg_confirm});
-    lock_file($lock) or error($text{pkg_busy});
+    ($in{ack} // '') eq '1' or disk_error($text{pkg_confirm});
+    lock_file($lock) or disk_error($text{pkg_busy});
 }
 my ($disk) = grep { $_->{device} eq $device } list_disks_partitions();
-error($text{disk_egone}) unless $disk && ($disk->{scheme} // '') =~ /\A(?:GPT|MBR)\z/;
+disk_error($text{disk_egone}) unless $disk && ($disk->{scheme} // '') =~ /\A(?:GPT|MBR)\z/;
 my $path = $device.($disk->{scheme} eq 'GPT' ? 'p' : 's').$index;
 my ($slice) = grep { $_->{number} eq $index && $_->{device} eq $path } @{$disk->{slices}};
-error($text{slice_egone}) unless $slice;
+disk_error($text{slice_egone}) unless $slice;
 my $lookup = sub {
     return grep { defined $_->{package} && $_->{package} eq ($in{package} // '') }
         slice_formats($disk,$slice);
 };
 my ($format) = $lookup->();
-error($text{data_invalid}) unless $format;
-error($text{pkg_present}) if formatter_command($format->{tool});
+disk_error($text{data_invalid}) unless $format;
+disk_error($text{pkg_present}) if formatter_command($format->{tool});
 # Use only the server-side package name. Both runs use the same local catalogue.
 my $pkg = $format->{package};
 my $plan = backquote_command("$client install -U -n $pkg </dev/null 2>&1");
@@ -52,12 +52,12 @@ my $snapshot = sha256_hex(join "\0",$path,$slice->{type},$pkg,($plan // ''));
 my $back = 'edit_slice.cgi?device='.urlize($device).'&slice='.$index;
 if ($failed) {
     unlock_file($lock) if $apply;
-    ui_print_header(undef,$text{pkg_title},'');
-    print ui_alert_box(html_escape($text{pkg_plan_failed}),'warning');
+    ui_print_header(undef,$text{pkg_title},'', "intro");
+    print disk_result(0,$text{pkg_plan_failed});
     print '<pre>',html_escape($plan),'</pre>' if defined $plan;
 }
 elsif (!$apply) {
-    ui_print_header(undef,$text{pkg_title},'');
+    ui_print_header(undef,$text{pkg_title},'', "intro");
     print '<p>',html_escape(text('pkg_explain',$pkg)),'</p><pre>',html_escape($plan),'</pre>';
     print ui_form_start('install_tool.cgi','post'),ui_hidden('device',$device),
         ui_hidden('slice',$index),ui_hidden('package',$pkg),ui_hidden('stage','apply'),
@@ -67,21 +67,25 @@ elsif (!$apply) {
 else {
     if (($in{snapshot} // '') ne $snapshot) {
         unlock_file($lock);
-        error($text{pkg_changed});
+        disk_error($text{pkg_changed});
     }
-    ui_print_unbuffered_header(undef,$text{pkg_title},'');
+    ui_print_unbuffered_header(undef,$text{pkg_title},'', "intro");
     my $cmd = "$client install -U -y $pkg";
     additional_log('exec',undef,$cmd);
     my $out = backquote_command("$cmd </dev/null 2>&1");
     my $bad = $? || !defined $out;
     # Discard pre-install misses, including both names of the exFAT tool.
-    local %main::has_command_cache;
-    my ($check) = $lookup->();
-    my $ok = !$bad && formatter_command($check->{tool});
+    my $ok;
+    {
+        no warnings 'once';
+        local %main::has_command_cache;
+        my ($check) = $lookup->();
+        $ok = !$bad && formatter_command($check->{tool});
+    }
     unlock_file($lock);
     webmin_log($ok ? 'pkg_install' : 'pkg_failed','object',$pkg);
     my $result = $bad ? 'pkg_failed' : $ok ? 'pkg_done' : 'pkg_unverified';
-    print ui_alert_box(html_escape(text($result,$pkg)),$ok ? 'success' : 'warning');
+    print disk_result($ok,text($result,$pkg));
     print '<pre>',html_escape($out),'</pre>' if length($out // '');
 }
 ui_print_footer($back,$text{slice_return});

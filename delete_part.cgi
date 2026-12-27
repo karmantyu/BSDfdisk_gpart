@@ -7,30 +7,30 @@ no warnings 'redefine';
 no warnings 'uninitialized';
 require './bsdfdisk-lib.pl';
 our ( %in, %text, $module_name );
-&ReadParse();
+read_disk_inputs();
 begin_disk_write() if $in{'confirm'};
 
 # Get the disk and slice
 my @disks = &list_disks_partitions();
 # Validate inputs
 ($in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ && $in{'device'} !~ /\.\./)
-  or &error( $text{'disk_edevice'} || 'Invalid device' );
-$in{'slice'}  =~ /^\d+$/ or &error( $text{'slice_egone'} );
-$in{'part'}   =~ /^[a-z]$/ or &error( $text{'part_egone'} );
+  or disk_error( $text{'disk_edevice'} || 'Invalid device' );
+$in{'slice'}  =~ /^\d+$/ or disk_error( $text{'slice_egone'} );
+$in{'part'}   =~ /^[a-z]$/ or disk_error( $text{'part_egone'} );
 my ($disk) = grep { $_->{'device'} eq $in{'device'} } @disks;
-$disk || &error( $text{'disk_egone'} );
+$disk || disk_error( $text{'disk_egone'} );
 my $in_slice_num = int($in{'slice'});
 my ($slice) = grep { int($_->{'number'}) == $in_slice_num } @{ $disk->{'slices'} };
-$slice || &error( $text{'slice_egone'} );
+$slice || disk_error( $text{'slice_egone'} );
 my ($part) = grep { $_->{'letter'} eq $in{'part'} } @{ $slice->{'parts'} };
-$part || &error( $text{'part_egone'} );
-error($text{delete_path_error}) if $in{confirm}
+$part || disk_error( $text{'part_egone'} );
+disk_error($text{delete_path_error}) if $in{confirm}
     && (!length($part->{device} // '') || ($in{confirm_device} // '') ne $part->{device});
 
 my $guard = $in{'confirm'} ? undef : partition_write_error($disk, $slice, $part);
-error($guard) if $guard;
+disk_error($guard) if $guard;
 my $identity = partition_identity($slice, $part);
-&ui_print_header( $part->{'desc'}, $text{'dpart_title'}, "" );
+&ui_print_header( html_escape($part->{'desc'}), $text{'dpart_title'}, "", "intro");
 
 if ( $in{'confirm'} ) {
 
@@ -39,17 +39,16 @@ if ( $in{'confirm'} ) {
     my $err = &delete_partition( $disk, $slice, $part, $in{'identity'} // '' );
     end_disk_write();
     if ($err) {
-        print &text( 'dpart_failed', &html_escape($err) ), "<p>\n";
+        print disk_result(0,text('dpart_failed',$err));
     }
     else {
-        print $text{'dpart_done'}, "<p>\n";
+        print disk_result(1,$text{dpart_done});
         &webmin_log( "delete", "part", $part->{'device'}, $part );
     }
 }
 else {
     # Ask first
-    my @st  = &fdisk::device_status( $part->{'device'} );
-    my $use = &fdisk::device_status_link(@st); # returns safe HTML link(s); ensure upstream sanitization
+    my $use = disk_status_link(fdisk::device_status($part->{device}));
     print ui_alert_box($text{'backup_destructive'}, 'warning'), table_backup_offer($disk);
     print danger_controls(ui_confirmation_form(
         "delete_part.cgi",

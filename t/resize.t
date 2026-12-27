@@ -34,10 +34,11 @@ sub ui_table_end { '' }
 sub ui_table_row { "$_[0] = $_[1]\n" }
 sub ui_alert_box { $_[0] }
 sub ui_textbox { "$_[0] $_[1]" }
+sub ui_checkbox { join ' ', @_ }
 sub ui_select { '' }
 my (%hidden, @writes, @logs, @status, $locked);
 sub ui_hidden { $hidden{$_[0]} = $_[1]; return '' }
-sub ui_confirmation_form { ui_hidden(@$_) foreach @{ $_[2] }; return $_[1] }
+sub ui_confirmation_form { ui_hidden(@$_) foreach @{ $_[2] }; return $_[1].($_[4] // '') }
 sub fdisk::device_status { @status }
 sub webmin_log { push @logs, [@_] }
 sub lock_file { $locked = 1 }
@@ -228,6 +229,12 @@ is_deeply([adjacent_space($gpt, $p)], [100, 50], 'only directly adjacent gaps');
 is_deeply([adjacent_space($s, $d)], [100, 300], 'BSD gaps use slice coordinates');
 like(adjacent_space_rows($gpt, $gpt, $p), qr/409600 bytes.*204800 bytes/s, '4K units');
 ok(!growth_target($gpt, $z), 'exclude ZFS');
+my $last_disk = {scheme=>'GPT',sectorsize=>512,free=>[[101077720,111077720]]};
+my $last = {type=>'freebsd-zfs',number=>4,startblock=>111077720,blocks=>10000000};
+is_deeply([adjacent_space($last_disk,$last)],[10000000,0],'da11p4 has 4.77 GiB before and none after');
+ok(!growth_target($last_disk,$last,undef,{name=>'aztaa'}),'never grow an active pool into an earlier gap');
+ok(!growth_target($last_disk,$last,undef,undef,{action=>'create',empty=>1,uuid=>'test'}),
+    'a pool-free partition also keeps its starting block');
 ok(!growth_target($mbr, $s), 'exclude MBR container');
 ok(!growth_target({%$gpt, corrupt => 1}, $p), 'exclude corrupt table');
 ok(!growth_target({%$gpt, free => [[40,140],[941,1000]]}, $p), 'no space after target');
@@ -240,6 +247,37 @@ for my $pair (['linux-data','ext2fs'], ['ms-basic-data','ntfs'],
     ($type, $fs) = @$pair;
     $tables =~ s/140 300 2 \S+/140 300 2 $type/;
     like(request(%g), qr/new_blocks 350/, "recognize $type with $fs");
+    my $name = filesystem_name($fs);
+    my $review = request(%hidden, new_blocks => 320);
+    like($review, qr/grow_data_before \Q$name\E.*Formatting erases files/s, "$name preview explains consequences");
+    like($review, qr/ack 1 grow_data_ack \Q$name\E 0 required.*confirm_device/s, "$name needs explicit confirmation");
+    my %apply_data = (%hidden, confirm => 1);
+    my $dev = '/dev/ada0p2';
+    my $backups = 0;
+    local *main::backup_partition_tables = sub { $backups++; return undef };
+    for my $bad ({confirm_device=>$dev}, {ack=>1}, {ack=>1,confirm_device=>'/dev/ada0p3'}) {
+        like(request(%apply_data,%$bad), qr/\Q$text{table_confirm_error}\E/, "$name rejects incomplete confirmation");
+    }
+    is($backups, 0, 'confirmation precedes table backup');
+    is_deeply(\@writes, [], 'preview and rejected requests leave the partition alone');
+    local *main::nice_size = sub {
+        return $main::theme_forbid_nice_size ? "$_[0] bytes" : "<span data-filesize-bytes=\"$_[0]\">$_[0] bytes</span>";
+    };
+    my $result = request(%apply_data, ack=>1, confirm_device=>$dev);
+    like($result, qr/Partition growth succeeded.*grow_data_after \Q$name\E 81920 bytes.*Formatting erases files/s,
+        "$name result identifies added space and explains reformatting");
+    is_deeply(\@writes, ['gpart resize -i 2 -s 320 ada0 2>&1'], "$name only changes the partition");
+    $actual = undef;
+    @writes = @logs = ();
+    next unless $fs eq 'exfat';
+    for my $after (undef, '', 'ntfs') {
+        local *main::filesystem_signature = sub { defined($actual) ? $after : 'exfat' };
+        my $unknown = request(%apply_data, ack=>1, confirm_device=>$dev);
+        like($unknown, qr{grow_data_unknown exFAT /dev/ada0p2}, 'warn when exFAT cannot be confirmed after resize');
+        unlike($unknown, qr/Partition growth succeeded|Formatting erases files/, 'no all-clear or reformat suggestion on failed probe');
+        $actual = undef;
+        @writes = @logs = ();
+    }
 }
 ($type, $fs) = ('freebsd-ufs', 'ufs');
 $tables =~ s/140 300 2 \S+/140 300 2 $type [bootme]/;
@@ -252,7 +290,8 @@ like(request(%preview,new_blocks=>1,mode=>'max'),qr/New ending block = 489/,'use
 like(request(%preview,new_blocks=>'1.25',unit=>'MiB'),qr/New ending block = 459/,'fractional MiB');
 is($preview{stage}, 'preview', 'initial form requires preview');
 for my $invalid ('', 0, 299, 300, 351, 400, -1, '310M', '310.5', "310\n", '3e2') {
-    like(request(%preview, new_blocks => $invalid), qr/grow_range 301 350/, "reject [$invalid]");
+    my $expected = $invalid =~ /\n/ ? $text{disk_bad_input} : 'grow_range 301 350';
+    like(request(%preview, new_blocks => $invalid), qr/\Q$expected\E/, "reject [$invalid]");
 }
 like(request(%preview, new_blocks => 320), qr/New ending block = 459.*grow_blocks 30 122880 bytes/s,
     'preview shows inclusive end and remaining gap');
@@ -260,6 +299,8 @@ my %apply = %hidden;
 is($apply{stage}, 'apply', 'confirmation form');
 like(request(%apply), qr/confirm the preview/, 'explicit confirmation required');
 $apply{confirm} = 1;
+like(request(%apply),qr/Check the acknowledgement/,'UFS resize requires acknowledgement and device');
+@apply{qw(ack confirm_device)} = (1,'/dev/ada0p2');
 {
     local $ENV{'REQUEST_METHOD'} = 'GET';
     like(request(%apply), qr/confirm the preview/, 'GET cannot write');
@@ -325,16 +366,24 @@ is($logs[-1][3]{verified}, 1, 'verified growth logged');
 $actual = undef;
 like(request(device => '/dev/da1', slice => 1, part => 'd'), qr/new_blocks 500/, 'BSD maximum');
 like(request(%hidden, new_blocks => 500), qr/New ending block = 599/, 'BSD preview');
-like(request(%hidden, confirm => 1), qr/new partition boundary was verified/, 'BSD growth to end');
+like(request(%hidden, confirm => 1, ack=>1,confirm_device=>'/dev/da1s1d'), qr/new partition boundary was verified/, 'BSD growth to end');
 is($writes[-1], 'gpart resize -i 4 -s 500 da1s1 2>&1', 'BSD d maps to index 4 in slice');
 is(scalar @writes, 2, 'only confirmed requests resize');
+
+$actual = undef;
+$clean = 0;
+my $unverified = request(%apply);
+like($unverified,qr/size could not be verified/,'warn about unverified UFS after partition growth');
+unlike($unverified,qr/expand\.cgi/,'do not offer expansion on unverified UFS');
+$clean = 1;
 
 $actual = undef;
 @writes = ();
 $fs = '';
 like(request(%g),qr/new_blocks 350.*No filesystem was recognized/s,'grow before formatting a GPT UFS slice');
 like(request(%hidden,mode=>'max'),qr/New ending block = 489.*No filesystem was recognized/s,'preview unformatted growth');
-my %blank = (%hidden,confirm=>1);
+my %blank = (%hidden,confirm=>1,ack=>1);
+like(request(%blank,ack=>0),qr/confirm the preview/,'unformatted UFS requires acknowledgement');
 {
     local *main::backup_partition_tables = sub { $fs='zfs'; return undef };
     like(request(%blank),qr/requested size changed/,'new signature during backup cancels growth');
@@ -357,7 +406,7 @@ $fs = 'ufs';
 $tables =~ s/^\s+440 50 - free - .*?$//m;
 like(request(%g), qr/Potential additional capacity = expand_bytes 204800 bytes/s,
     'use UFS fragment size even with no gap after partition');
-my %ufs = (%hidden, confirm => 1);
+my %ufs = (%hidden, confirm => 1, ack=>1,confirm_device=>'/dev/ada0p2');
 is($dry_runs, 1, 'dry run on preview');
 like(request(%hidden), qr/confirm the preview/, 'explicit confirmation required for filesystem');
 {
@@ -401,7 +450,7 @@ is($logs[-1][0], 'expand_ufs', 'UFS operation logged');
 like(request(%ufs), qr/available capacity changed/, 'cannot replay confirmation');
 $fragments = 20;
 like(request(device => '/dev/da1', slice => 1, part => 'd'), qr/expand_question_ufs/, 'BSD preview');
-like(request(%hidden, confirm => 1), qr/capacity increase was verified/, 'BSD growfs verified');
+like(request(%hidden, confirm => 1, ack=>1,confirm_device=>'/dev/da1s1d'), qr/capacity increase was verified/, 'BSD growfs verified');
 is($writes[-1], "printf 'yes\\n' | growfs /dev/da1s1d 2>&1", 'BSD partition device');
 
 @writes = ();
@@ -409,7 +458,8 @@ $type = 'freebsd-zfs';
 $mode = 'r1w1e1';
 my %zargs = (device => '/dev/ada0', slice => 3);
 like(request(%zargs), qr/expand_question_zfs \/dev\/ada0p3 zroot/, 'single online provider');
-my %online = (%hidden, confirm => 1);
+my %approved = (confirm=>1,ack=>1,confirm_device=>'/dev/ada0p3');
+my %online = (%hidden, %approved);
 my $good = $pool_status;
 for my $bad ('/dev/ada0p30','/dev/gpt/zfs0','mirror-0','/dev/ada0p4') {
     $pool_status = $good;
@@ -454,7 +504,7 @@ like(request(%zargs),qr/mirror-0.*262144 bytes/s,'mirror uses leaf size, even if
     is($devices->{'/dev/ada0p3'}{vdev_count},2,'last mirror member displays same count');
     ok(!exists $devices->{NAME},'status header is not a pool device');
 }
-my %mirror = (%hidden,confirm=>1);
+my %mirror = (%hidden,%approved);
 $live_guid='112233445566778898';
 like(request(%mirror),qr/available capacity changed/,'same path with new leaf GUID cancels expansion');
 $live_guid='112233445566778899';
@@ -467,7 +517,7 @@ like(request(%zargs),qr/single direct device/,'invalid RAID-Z2 member count');
 $pool_status =~ s{            /dev/ada1p3}{            /dev/ada2p3 ONLINE 0 0 0\n            /dev/ada1p3};
 $leaf_extra = 131072;
 like(request(%zargs),qr/raidz2-0.*131072 bytes/s,'RAID-Z2 selected leaf');
-like(request(%hidden,confirm=>1),qr/Pool size is unchanged/,'one RAID-Z member only');
+like(request(%hidden,%approved),qr/Pool size is unchanged/,'one RAID-Z member only');
 $leaf_extra = undef;
 {
     local *main::has_command = sub { $_[0] =~ /^(gpart|glabel|zpool)$/ };
@@ -478,7 +528,7 @@ $leaf_extra = undef;
         $pool_status=$good;
         $pool_status =~ s{/dev/ada0p3}{$alias};
         like(request(%zargs),qr/\Q$alias\E/,'match GEOM alias');
-        like(request(%hidden,confirm=>1),qr/capacity increase was verified/,'verify alias expansion');
+        like(request(%hidden,%approved),qr/capacity increase was verified/,'verify alias expansion');
         is($writes[-1],"zpool online -e zroot $alias 2>&1",'use the verified ZFS path');
     }
 }

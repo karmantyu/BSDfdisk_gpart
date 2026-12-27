@@ -3,22 +3,22 @@ use strict;
 use warnings;
 require './bsdfdisk-lib.pl';
 our (%in,%text,$bsdfdisk_reads);
-ReadParse();
+read_disk_inputs();
 local $ENV{LC_ALL}='C';
 local $bsdfdisk_reads;
 error_setup($text{ds_manage});
 my $stage=$in{stage} // '';
 my $apply=$stage eq 'apply';
-growth_request_method($stage) && $stage =~ /\A(?:preview|apply)?\z/ or error($text{ds_invalid});
+growth_request_method($stage) && $stage =~ /\A(?:preview|apply)?\z/ or disk_error($text{ds_invalid});
 my $editable = disk_access('datasets');
 require_disk_access('datasets') if $stage;
 begin_disk_write('datasets') if $apply;
 my ($disk,$slice,$part)=growth_request_objects(\%in);
-my $member=get_zfs_device_info($part || $slice) or error($text{ds_invalid});
+my $member=get_zfs_device_info($part || $slice) or disk_error($text{ds_invalid});
 my $pool=$member->{pool};
 my $ds=$in{dataset} // '';
 $pool =~ /\A[A-Za-z][\w.:-]*\z/ && $ds =~ m{\A\Q$pool\E(?:/[A-Za-z0-9_][A-Za-z0-9_.:-]*)+\z}
-    or error($text{ds_invalid});
+    or disk_error($text{ds_invalid});
 my $q=quote_path($ds);
 my $p=quote_path($pool);
 my $read=sub {
@@ -26,24 +26,24 @@ my $read=sub {
     my $result=backquote_command("$query 2>/dev/null");
     if ($? || !defined $result || !length $result) {
         return '' if $optional;
-        error($text{ds_invalid});
+        disk_error($text{ds_invalid});
     }
     chomp $result;
     return $result;
 };
 my $properties=$read->("zpool list -Hp -o name,guid,health,readonly,bootfs $p");
 my ($poolid,$boot)=$properties =~ /\A\Q$pool\E\h+(\d+)\h+ONLINE\h+off\h+(\S+)\z/;
-error($text{ds_invalid}) unless $poolid && ($boot eq '-' || $boot =~ m{^\Q$pool\E(?:/|$)})
+disk_error($text{ds_invalid}) unless $poolid && ($boot eq '-' || $boot =~ m{^\Q$pool\E(?:/|$)})
     && $boot !~ m{^\Q$ds\E(?:/|$)};
 my $fields='name,guid,type,mounted,compression,volsize,volblocksize';
 my $state=$read->("zfs list -Hp -o $fields $q");
 my ($name,$guid,$kind,$mounted,$compression,$size,$block)=split /\t/,$state;
-error($text{ds_invalid}) unless $name eq $ds && $guid =~ /^\d+$/ && $kind =~ /^(filesystem|volume)$/ && defined $block;
+disk_error($text{ds_invalid}) unless $name eq $ds && $guid =~ /^\d+$/ && $kind =~ /^(filesystem|volume)$/ && defined $block;
 my $vol=$kind eq 'volume';
 my ($parent) = $ds =~ m{^(.+)/};
 my ($effective,$source) = split /\t/,$read->("zfs get -H -o value,source compression $q",1),2;
 my $known = defined $source && $effective eq $compression;
-error($text{ds_invalid}) if $stage && !$known;
+disk_error($text{ds_invalid}) if $stage && !$known;
 my $local = $known && ($source eq 'local' || $source eq 'received');
 my $origin = !$known ? $text{status_unknown}
     : $source =~ /^inherited from (.+)$/ ? text('ds_from',$1)
@@ -90,21 +90,21 @@ if (!$stage || $change_path) {
 }
 if ($stage) {
     if ($change_path) {
-        error($blocked) if $blocked;
+        disk_error($blocked) if $blocked;
         if ($action eq 'rename') {
-            $value =~ /\A[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}\z/ or error($text{ds_invalid});
+            $value =~ /\A[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}\z/ or disk_error($text{ds_invalid});
             ($after=$ds) =~ s{[^/]+$}{$value};
-            error($text{ds_invalid}) if $after eq $ds;
+            disk_error($text{ds_invalid}) if $after eq $ds;
             $cmd="zfs rename $q ".quote_path($after);
         }
         else {
-            error($text{ds_invalid}) if length $value;
+            disk_error($text{ds_invalid}) if length $value;
             $cmd="zfs destroy $q";
             $dry=$read->("zfs destroy -nv $q");
         }
     }
     elsif ($action eq 'compression' && grep { $_ eq $value } @methods) {
-        error($apply ? $text{ds_invalid} : $text{ds_same}) if $value eq $compression && $source eq 'local';
+        disk_error($apply ? $text{ds_invalid} : $text{ds_same}) if $value eq $compression && $source eq 'local';
         $cmd="zfs set compression=$value $q";
     }
     elsif ($action eq 'inherit' && $local && !length $value) {
@@ -115,12 +115,12 @@ if ($stage) {
     elsif ($vol && $action eq 'volsize') {
         my $bytes=size_in_blocks($value,'MiB',1);
         $bytes && $block =~ /^[1-9]\d*$/ && $size =~ /^\d+$/ && $bytes > $size && $bytes % $block == 0
-            or error($text{ds_invalid});
+            or disk_error($text{ds_invalid});
         $cmd="zfs set volsize=$bytes $q";
     }
-    else { error($text{ds_invalid}) }
+    else { disk_error($text{ds_invalid}) }
     my $confirmed=join '|',$identity,($action eq 'inherit' ? ($after) : ()),($mount // ''),$cmd;
-    ($in{identity} // '') eq ($apply ? $confirmed : $identity) or error($text{ds_invalid});
+    ($in{identity} // '') eq ($apply ? $confirmed : $identity) or disk_error($text{ds_invalid});
     $identity=$confirmed;
 }
 my $url=zfs_form_url($disk,$slice,$part,$vol ? 'zvol' : 'zfs');
@@ -131,14 +131,14 @@ my $manage_url = sub {
         .($part ? '&part='.urlize($part->{letter}) : '').'&dataset='.urlize($target);
 };
 if ($apply) {
-    ($in{confirm} // '') eq $ds or error($text{ds_invalid});
-    error($text{ds_mount_confirm}) if $mount && ($in{allow_unmount} // '') ne '1';
+    ($in{confirm} // '') eq $ds or disk_error($text{ds_invalid});
+    disk_error($text{ds_mount_confirm}) if $mount && ($in{allow_unmount} // '') ne '1';
     my $err=disk_write_command($cmd);
     end_disk_write();
-    error(html_escape($err)) if $err;
+    disk_error($err) if $err;
     webmin_log("dataset_$action",$kind,$ds,{value=>$value});
 }
-ui_print_header(undef,$text{ds_manage},'');
+ui_print_header(undef,$text{ds_manage},'', "intro");
 unless ($apply) {
     print ui_table_start($text{$vol ? 'ds_volume' : 'ds_filesystem'},undef,2);
     print ui_table_row($text{ds_parent},'<a href="'.html_escape($manage_url->($parent)).'">'.html_escape($parent).'</a>');
@@ -183,7 +183,7 @@ my $form=sub {
 };
 if ($apply) {
     print '<h3>',html_escape($action eq 'rename' ? $after : $ds),'</h3>';
-    print '<p role="status"><strong>',html_escape($text{ds_done}),'</strong></p>';
+    print disk_result(1,$text{ds_done});
     print '<pre>',html_escape($cmd),'</pre>';
 }
 elsif ($stage) {
@@ -228,6 +228,6 @@ elsif ($editable && $known) {
         print '</div>',ui_form_end();
     }
 }
-elsif (!$known) { print ui_alert_box($text{ds_invalid},'warning') }
+elsif (!$known) { print disk_result(0,$text{ds_invalid}) }
 if ($apply && $action eq 'rename') { ui_print_footer($manage_url->($after),$text{ds_manage}) }
 else { ui_print_footer($url,$text{pool_datasets}) }

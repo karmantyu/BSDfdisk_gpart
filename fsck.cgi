@@ -7,7 +7,7 @@ no warnings 'redefine';
 no warnings 'uninitialized';
 require './bsdfdisk-lib.pl';
 our ( %in, %text, $module_name );
-&ReadParse();
+read_disk_inputs();
 &error_setup( $text{'fsck_err'} );
 my $repair = ($in{repair} // '') eq '1';
 begin_disk_write() if $repair;
@@ -15,19 +15,19 @@ begin_disk_write() if $repair;
 # Get the disk and slice
 my @disks = &list_disks_partitions();
 $in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/
-  or &error( $text{'disk_edevice'} || 'Invalid device' );
-$in{'device'} !~ /\.\./  or &error( $text{'disk_edevice'} || 'Invalid device' );
-$in{'slice'}  =~ /^\d+$/ or &error( $text{'slice_egone'} );
-$in{'part'}   =~ /^[a-z]$/ or &error( $text{'part_egone'} ) if $in{'part'};
+  or disk_error( $text{'disk_edevice'} || 'Invalid device' );
+$in{'device'} !~ /\.\./  or disk_error( $text{'disk_edevice'} || 'Invalid device' );
+$in{'slice'}  =~ /^\d+$/ or disk_error( $text{'slice_egone'} );
+$in{'part'}   =~ /^[a-z]$/ or disk_error( $text{'part_egone'} ) if $in{'part'};
 my ($disk) = grep { $_->{'device'} eq $in{'device'} } @disks;
-$disk || &error( $text{'disk_egone'} );
+$disk || disk_error( $text{'disk_egone'} );
 my ($slice) = grep { $_->{'number'} eq $in{'slice'} } @{ $disk->{'slices'} };
-$slice || &error( $text{'slice_egone'} );
+$slice || disk_error( $text{'slice_egone'} );
 my ( $object, $part );
 
 if ( $in{'part'} ne '' ) {
     ($part) = grep { $_->{'letter'} eq $in{'part'} } @{ $slice->{'parts'} };
-    $part || &error( $text{'part_egone'} );
+    $part || disk_error( $text{'part_egone'} );
     $object = $part;
 }
 else {
@@ -36,16 +36,16 @@ else {
 
 my $dev = $object->{device};
 my $guard = partition_write_error($disk,$slice,$part);
-error($guard) if $guard;
-error($text{write_busy}) if !$part && $slice->{scheme};
+disk_error($guard) if $guard;
+disk_error($text{write_busy}) if !$part && $slice->{scheme};
 my $cmd = get_check_filesystem_command($disk,$slice,$part,$repair)
-    or error($text{fsck_unrecognized});
+    or disk_error($text{fsck_unrecognized});
 my $identity = partition_identity($slice,$part);
 if ($repair) {
-    error($text{write_changed}) unless ($in{identity} // '') eq $identity;
-    error($text{device_confirm_error}) unless ($in{confirm_device} // '') eq $dev;
+    disk_error($text{write_changed}) unless ($in{identity} // '') eq $identity;
+    disk_error($text{device_confirm_error}) unless ($in{confirm_device} // '') eq $dev;
 }
-ui_print_unbuffered_header($object->{desc},$text{fsck_title},'');
+ui_print_unbuffered_header($object->{desc},$text{fsck_title},'', "intro");
 print text('fsck_checking','<tt>'.html_escape($dev).'</tt>'),"<br>\n";
 additional_log('exec',undef,$cmd);
 my $out = backquote_command("$cmd 2>&1");
@@ -53,10 +53,10 @@ my $status = $?;
 end_disk_write() if $repair;
 print '<pre>',html_escape($out // ''),'</pre>';
 if (defined $out && !$status) {
-    print $text{fsck_done};
+    print disk_result(1,$text{fsck_done});
 }
 else {
-    print $text{fsck_failed};
+    print disk_result(0,$text{fsck_failed});
     if (!$repair && disk_access('partitions') && defined $out && $status > 0 && !($status & 127) && ($status >> 8) < 126) {
         print ui_alert_box($text{fsck_repair_warn},'warning'),table_backup_offer($disk);
         print ui_form_start('fsck.cgi','post'),ui_hidden('device',$disk->{device}),

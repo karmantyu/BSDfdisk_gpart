@@ -7,28 +7,28 @@ no warnings 'redefine';
 no warnings 'uninitialized';
 require './bsdfdisk-lib.pl';
 our ( %in, %text, $module_name );
-&ReadParse();
+read_disk_inputs();
 our $bsdfdisk_reads;
 local $bsdfdisk_reads = {};
 
 # Get the disk
 my @disks = &list_disks_partitions();
 $in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/
-  or &error( $text{'disk_edevice'} || 'Invalid device' );
-$in{'device'} !~ /\.\./ or &error( $text{'disk_edevice'} || 'Invalid device' );
+  or disk_error( $text{'disk_edevice'} || 'Invalid device' );
+$in{'device'} !~ /\.\./ or disk_error( $text{'disk_edevice'} || 'Invalid device' );
 my ($disk) = grep { $_->{'device'} eq $in{'device'} } @disks;
-$disk || &error( $text{'disk_egone'} );
+$disk || disk_error( $text{'disk_egone'} );
 
 my $url_device = &urlize( $in{'device'} );
 
-&ui_print_header( $disk->{'desc'}, $text{'nslice_title'}, "" );
+&ui_print_header( html_escape($disk->{'desc'}), $text{'nslice_title'}, "", "intro");
 
 my $scheme = $disk->{'scheme'} || '';
 my $is_gpt = $scheme eq 'GPT';
 print mbr_slot_notice($disk);
 my $new = new_slice_defaults($disk, $in{'start'}, $in{'end'});
 if ($new->{'error'}) {
-    print "<p><b>", &html_escape($new->{'error'}), "</b></p>\n";
+    print disk_result(0,$new->{'error'});
     &ui_print_footer( "edit_disk.cgi?device=$url_device", $text{'disk_return'} );
     exit;
 }

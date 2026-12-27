@@ -10,7 +10,7 @@ local $ENV{LC_ALL} = 'C';
 my $err = check_fdisk();
 if ($err) {
     ui_print_header(undef, $text{'index_title'}, "", "intro", 1, 1, 0);
-    print "<b>$text{'index_problem'}</b><br>\n$err\n";
+    print disk_result(0,text('index_problem',$err));
     ui_print_footer("/", $text{'index_return'});
     exit;
 }
@@ -18,6 +18,7 @@ if ($err) {
 # Print header with help link
 ui_print_header(undef, $text{'index_title'}, "", "intro", 1, 1, 0,
                 help_search_link(is_using_gpart() ? "gpart" : "fdisk", "man"));
+print ui_alert_box(html_escape($text{fdisk_legacy}), 'info') unless is_using_gpart();
 
 # Keep da2 before da10 without changing device names in links.
 my @disks = list_disks_partitions();

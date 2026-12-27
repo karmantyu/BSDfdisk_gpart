@@ -4,7 +4,7 @@ use strict;
 use warnings;
 require './bsdfdisk-lib.pl';
 our (%in,%text,$bsdfdisk_reads);
-ReadParse();
+read_disk_inputs();
 local $ENV{'LC_ALL'} = 'C';
 local $bsdfdisk_reads;
 error_setup($text{'pool_error'});
@@ -12,7 +12,7 @@ my $stage = $in{stage} // '';
 my $op = $in{operation} // '';
 growth_request_method($stage) && !exists $in{part}
   && $op =~ /\A(?:create|import)\z/ && $stage =~ /\A(?:preview|apply)?\z/
-  or error($text{'pool_request'});
+  or disk_error($text{'pool_request'});
 my $apply = $stage eq 'apply';
 begin_disk_write() if $apply;
 my ($disk,$slice) = growth_request_objects(\%in);
@@ -22,9 +22,9 @@ my $import = $op eq 'import';
 my $title = $import ? $text{'pool_import'} : $text{'pool_create'};
 my $check = sub {
     my $guard = partition_write_error($disk,$slice);
-    error($guard) if $guard;
+    disk_error($guard) if $guard;
     my $info = zfs_pool_candidate($disk,$slice);
-    error($text{'pool_changed'}) unless $info && $info->{action} eq $op
+    disk_error($text{'pool_changed'}) unless $info && $info->{action} eq $op
       && $info->{uuid} eq $slice->{write_uuid};
     return $info;
 };
@@ -37,30 +37,31 @@ if ($stage) {
     if (!$import) {
         $name =~ /\A[A-Za-z][A-Za-z0-9_.-]{0,62}\z/
           && $name !~ /\A(?:mirror|raidz|draid|spare|log|cache|special|dedup|c[0-9])/i
-          or error($text{'pool_badname'});
+          or disk_error($text{'pool_badname'});
     }
     my $expected = $apply ? "$snap|$name" : $snap;
-    ($in{snapshot} // '') eq $expected or error($text{'pool_changed'});
+    ($in{snapshot} // '') eq $expected or disk_error($text{'pool_changed'});
     my $names = backquote_command('zpool list -H -o name 2>/dev/null');
-    error($text{'pool_badname'}) if $? || !defined $names || $names =~ /^\Q$name\E$/m;
+    disk_error($text{'pool_badname'}) if $? || !defined $names || $names =~ /^\Q$name\E$/m;
     if ($import) {
         $cmd = 'zpool import -N ' . ($force ? '-f ' : '') . "-d $q $info->{id}";
     }
     else {
         my $args = '-m none -o ashift=12 ' . quote_path($name) . " $q";
         $dry = backquote_command("zpool create -n $args 2>&1");
-        error(html_escape($dry || $text{'pool_error'})) if $? || !defined $dry;
+        disk_error($dry || $text{'pool_error'}) if $? || !defined $dry;
         $cmd = "zpool create $args";
     }
 }
 my $done;
 if ($apply) {
-    ($in{confirm_device} // '') eq $dev && ($in{confirm} // '') eq '1'
+    ($in{confirm} // '') eq '1'
+      && ($import ? ($in{confirm_device} // '') eq $dev : $info->{empty})
       && (!$force || ($in{exclusive} // '') eq '1')
-      or error($text{'pool_confirm_error'});
+      or disk_error($import ? $text{pool_confirm_error} : $text{format_first_error});
     my $err = backup_partition_tables($disk);
-    error($err) if $err;
-    $check->()->{snapshot} eq $snap or error($text{'pool_changed'});
+    disk_error($err) if $err;
+    $check->()->{snapshot} eq $snap or disk_error($text{'pool_changed'});
     my $out = backquote_command("$cmd 2>&1");
     my $failed = $? || !defined $out;
     if (!$failed) {
@@ -73,12 +74,12 @@ if ($apply) {
           && $list =~ /\A\Q$name\E\t\Q$label->{id}\E\tONLINE\s*\z/;
     }
     end_disk_write();
-    error(html_escape($out || $text{'pool_error'})) if $failed;
+    disk_error($out || $text{'pool_error'}) if $failed;
     webmin_log("pool_$op",'slice',$dev,{name=>$name,verified=>$done ? 1 : 0,force=>$force ? 1 : 0});
-    error($text{'pool_verify'}) unless $done;
+    disk_error($text{'pool_verify'}) unless $done;
 }
 
-ui_print_header(undef,$title,'');
+ui_print_header(undef,$title,'', "intro");
 my $footer = 'edit_slice.cgi?device='.urlize($disk->{device}).'&slice='.$slice->{number};
 print ui_table_start($title,undef,2);
 print ui_table_row($text{'part_device'},html_escape($dev));
@@ -88,14 +89,15 @@ print ui_table_row('GUID',html_escape($info->{id})) if $import;
 print ui_table_row($text{'pool_host'},html_escape($info->{host})) if $import;
 print ui_table_end();
 if ($done) {
-    print ui_alert_box($import ? $text{'pool_imported'} : $text{'pool_created'},'info');
+    print disk_result(1,$import ? $text{pool_imported} : $text{pool_created});
 }
 else {
-    print ui_alert_box($import ? $text{'pool_import_warn'} : $text{'pool_create_hint'},'warning');
+    print $import ? ui_alert_box($text{pool_import_warn},'warning')
+                  : ui_alert_box($text{pool_create_hint},'info');
     print ui_alert_box($text{'pool_exclusive'},'warning') if $force;
     print '<pre>',html_escape($dry),'</pre>' if $dry;
     print '<pre>',html_escape($cmd),'</pre>' if $cmd;
-    print table_backup_offer($disk);
+    print table_backup_offer($disk) if $import;
     print ui_form_start('pool.cgi','post');
     print ui_hidden('device',$disk->{device}), ui_hidden('slice',$slice->{number}),
         ui_hidden('operation',$op), ui_hidden('stage',$stage ? 'apply' : 'preview'),
@@ -106,10 +108,11 @@ else {
     if ($stage) {
         print ui_hidden('poolname',$name) unless $import;
         print '<p>',ui_checkbox('exclusive',1,$text{'pool_exclusive'},0),'</p>' if $force;
-        print '<p>',ui_checkbox('confirm',1,$text{'pool_ack'},0),'</p>';
-        print html_escape(text('pool_type_device',$dev)),' ',ui_textbox('confirm_device','',24);
+        my $ack = $import ? $text{pool_ack} : html_escape(text('pool_create_ack',$dev));
+        print '<p>',ui_checkbox('confirm',1,$ack,0,'required'),'</p>';
+        print confirm_device_field($dev) if $import;
     }
     my $end = ui_form_end([[undef,$stage ? $title : $text{'grow_preview'}]]);
-    print $stage ? danger_controls($end) : $end;
+    print $stage && $import ? danger_controls($end) : $end;
 }
 ui_print_footer($footer,$text{'slice_return'});

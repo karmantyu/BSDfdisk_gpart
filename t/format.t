@@ -35,7 +35,7 @@ sub ui_hidden { $hidden{$_[0]}=$_[1]; '' }
 sub ui_table_start { '' }
 sub ui_table_row { "$_[0] $_[1]\n" }
 sub ui_table_end { '' }
-sub ui_checkbox { $_[2] }
+sub ui_checkbox { join ' ', @_ }
 sub ui_textbox { $_[0] }
 sub ui_select { join ',',map { $_->[0] } @{$_[2]} }
 sub ui_alert_box { $_[0] }
@@ -114,15 +114,23 @@ for my $case (
     $type=$fmt =~ /^EXT/ ? 'linux-data' : 'ms-basic-data';
     $verified=$expected;
     $fs='';
-    like(page('POST',format=>$fmt),qr{\Q$cmd $dev\E.*confirm_device.*Format as \Q$fmt\E}s,"$fmt review");
+    my $review = page('POST',format=>$fmt);
+    like($review,qr{\Q$cmd $dev\E.*first_format 1 .*new partition.*0 required.*Format as \Q$fmt\E}s,"$fmt review");
+    unlike($review,qr/confirm_device/,'first format uses the checkbox');
     ok(!@writes && !$backups,'review is read only');
-    my %apply=(%hidden,confirm_device=>$dev,ack=>1);
+    my %apply=(%hidden,first_format=>1);
+    page('POST',%apply,first_format=>0);
+    ok(!@writes && !$backups,'explicit acknowledgement required');
     like(page('POST',%apply),qr/&lt;tool>.*filesystem family was verified/s,"$fmt verified");
     is_deeply(\@writes,["$cmd $dev </dev/null 2>&1"],'one command on exact target');
     ok(!$locked && $backups == 1,'backup and unlock');
 }
-$fs='';
+$fs='ext2fs';
 $type='linux-data';
+like(page('POST',format=>'EXT4'),qr/confirm_device/,'reformat still needs the target path');
+page('POST',%hidden,first_format=>1);
+ok(!@writes && !$backups,'first format flag cannot overwrite a recognized filesystem');
+$fs='';
 $size=1048576;
 page('POST',format=>'EXT2');
 like(data_format_button($part,'',$disk),qr/EXT2.*EXT3, EXT4.*16 MiB/,'small partition choices');
@@ -135,9 +143,9 @@ $missing='gpart';
 like(page('POST',format=>'EXT4'),qr/\Q$text{data_invalid}\E/,'legacy backend excluded');
 $missing='';
 page('POST',format=>'EXT4');
-my %apply=(%hidden,confirm_device=>$dev,ack=>1);
+my %apply=(%hidden,first_format=>1);
 for my $case ([format=>'FAT32'],[format=>'EXT2'],[format=>'EXT4 -F'],[part=>'a'],
-              [device=>'/dev/da0'],[slice=>3],[ack=>0],[confirm_device=>'wrong'],[snapshot=>'wrong']) {
+              [device=>'/dev/da0'],[slice=>3],[first_format=>0],[confirm_device=>'wrong'],[snapshot=>'wrong']) {
     page('POST',%apply,@$case);
     ok(!@writes && !$backups,"reject @$case");
 }
@@ -168,7 +176,7 @@ $bad='';
 $missing='mkexfatfs';
 like(page('POST',format=>'exFAT'),qr/mkfs\.exfat /,'alternate exFAT tool');
 $verified='ufs';
-like(page('POST',%hidden,confirm_device=>$dev,ack=>1),qr/\Q$text{data_unverified}\E/,'mismatch not success');
+like(page('POST',%hidden,first_format=>1),qr/\Q$text{data_unverified}\E/,'mismatch not success');
 is($log,'format_unverified','log distinguishes an unverified result');
 $bad='format';
 page('POST',format=>'NTFS');
@@ -184,12 +192,12 @@ for my $case ([fat32=>'FAT32'],[fat32lba=>'FAT32'],[fat16=>'FAT16'],
     $type=$case->[0];
     $fs='';
     my $review=page('POST',slice=>3,format=>$case->[1]);
-    like($review,qr{da11s3.*confirm_device}s,"MBR $type review");
+    like($review,qr{da11s3.*first_format}s,"MBR $type review");
     unlike($review,qr/GPT partition label/,'omit GPT label');
-    my %args=(%hidden,ack=>1);
+    my %args=(%hidden,first_format=>1);
     page('POST',%args,confirm_device=>'/dev/da11p3');
     ok(!@writes,'GPT path cannot confirm MBR');
-    page('POST',%args,confirm_device=>$dev);
+    page('POST',%args);
     like($writes[0] // '',qr{/dev/da11s3 },'MBR exact target');
 }
 $type='fat32';

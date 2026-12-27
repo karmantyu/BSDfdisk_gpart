@@ -6,7 +6,7 @@ no warnings 'redefine';
 no warnings 'uninitialized';
 require './bsdfdisk-lib.pl';
 our ( %in, %text, $module_name );
-&ReadParse();
+read_disk_inputs();
 our $bsdfdisk_reads;
 local $bsdfdisk_reads = {};
 my $extwidth = 100;
@@ -15,10 +15,10 @@ my $extwidth = 100;
 my @disks = &list_disks_partitions();
 
 # Validate input parameters
-$in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ or &error( $text{'disk_edevice'} );
-$in{'device'} !~ /\.\./                or &error( $text{'disk_edevice'} );
+$in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ or disk_error( $text{'disk_edevice'} );
+$in{'device'} !~ /\.\./                or disk_error( $text{'disk_edevice'} );
 my ($disk) = grep { $_->{'device'} eq $in{'device'} } @disks;
-$disk || &error( $text{'disk_egone'} );
+$disk || disk_error( $text{'disk_egone'} );
 
 # Cache commonly used values
 my $device     = $disk->{'device'};
@@ -34,7 +34,8 @@ my $disk_blocks =
   ? $disk_structure->{'total_blocks'}
   : ( $disk->{'blocks'} || 0 );
 
-&ui_print_header( $disk->{'desc'}, $text{'disk_title'}, "" );
+&ui_print_header( html_escape($disk->{'desc'}), $text{'disk_title'}, "", "intro");
+print disk_result(0,$text{fdisk_unreadable}) if $disk->{fdisk_unreadable};
 
 # Debug toggle bar
 print
@@ -78,51 +79,10 @@ print &ui_table_row( $text{'disk_scheme'},
 
 # GEOM details
 if ($geom_info) {
-    print &ui_table_hr();
-    print &ui_table_row( $text{'disk_geom_header'},
-        "<b>$text{'disk_geom_details'}</b>", 2 );
-    if ( $geom_info->{'mediasize'} ) {
-        print &ui_table_row( $text{'disk_mediasize'},
-            $geom_info->{'mediasize'} );
-    }
-    if ( $geom_info->{'sectorsize'} ) {
-        print &ui_table_row( $text{'disk_sectorsize'},
-            $geom_info->{'sectorsize'} . " " . $text{'disk_bytes'} );
-    }
-    if ( $geom_info->{'stripesize'} ) {
-        print &ui_table_row( $text{'disk_stripesize'},
-            $geom_info->{'stripesize'} . " " . $text{'disk_bytes'} );
-    }
-    if ( $geom_info->{'stripeoffset'} ) {
-        print &ui_table_row( $text{'disk_stripeoffset'},
-            $geom_info->{'stripeoffset'} . " " . $text{'disk_bytes'} );
-    }
-    if ( $geom_info->{'mode'} ) {
-        print &ui_table_row( $text{'disk_mode'},
-            &html_escape( $geom_info->{'mode'} ) );
-    }
-    if ( $geom_info->{'rotationrate'} ) {
-        if ( $geom_info->{'rotationrate'} eq "0" ) {
-            print &ui_table_row( $text{'disk_rotationrate'},
-                $text{'disk_ssd'} );
-        }
-        else {
-            print &ui_table_row( $text{'disk_rotationrate'},
-                $geom_info->{'rotationrate'} . " " . $text{'disk_rpm'} );
-        }
-    }
-    if ( $geom_info->{'ident'} ) {
-        print &ui_table_row( $text{'disk_ident'},
-            &html_escape( $geom_info->{'ident'} ) );
-    }
-    if ( $geom_info->{'lunid'} ) {
-        print &ui_table_row( $text{'disk_lunid'},
-            &html_escape( $geom_info->{'lunid'} ) );
-    }
-    if ( $geom_info->{'descr'} ) {
-        print &ui_table_row( $text{'disk_descr'},
-            &html_escape( $geom_info->{'descr'} ) );
-    }
+    print ui_table_end();
+    print geom_access_style();
+    print ui_table_start($text{disk_geom_details}, 'width=100%', 2);
+    print geom_detail_rows($device, $geom_info);
 }
 
 # Advanced information (cylinders, blocks)
@@ -167,14 +127,14 @@ if ( $in{'debug'} ) {
             foreach my $entry ( @{ $disk_structure->{'entries'} } ) {
                 print "  {\n";
                 foreach my $k ( sort keys %$entry ) {
-                    print "    $k: " . &html_escape( $entry->{$k} ) . "\n";
+                    print "    ",html_escape($k),": ",html_escape($entry->{$k}),"\n";
                 }
                 print "  },\n";
             }
             print "]\n";
         }
         else {
-            print "$key: " . &html_escape( $disk_structure->{$key} ) . "\n";
+            print html_escape($key),": ",html_escape($disk_structure->{$key}),"\n";
         }
     }
     print "</pre>";
@@ -252,9 +212,9 @@ if ( $in{'debug'} ) {
     print "<div class='panel-body'>";
     print "<pre>Partition Details Mapping:\n";
     foreach my $pnum ( sort { $a <=> $b } keys %part_details ) {
-        print "  $pnum: {\n";
+        print "  ",html_escape($pnum),": {\n";
         foreach my $k ( sort keys %{ $part_details{$pnum} } ) {
-            print "    $k: "
+            print "    " . html_escape($k) . ": "
               . &html_escape( $part_details{$pnum}->{$k} ) . "\n";
         }
         print "  },\n";
@@ -279,7 +239,7 @@ if ($gpt) {
         next unless $member || $s->{'type'} =~ /\A(?:freebsd-ufs|freebsd-zfs|linux-data|ms-basic-data)\z/;
         $e->{ambiguous} = $member && $member->{ambiguous};
         @$e{qw(detected_fs fs_display)} = $e->{ambiguous}
-            ? (undef,$text{zfs_ambiguous}) : gpt_filesystem_display($s, $member);
+            ? (undef,$text{zfs_ambiguous}) : gpt_filesystem_display($s, $member, $disk);
         if (!$member && ($e->{detected_fs} // '') eq 'zfs') {
             my $label = zfs_disk_label($s->{device});
             $e->{pool_label} = $label->{name} if $label && !$label->{empty};
@@ -425,8 +385,7 @@ else {
             push( @cols, $s->{'startblock'} );
             push( @cols, $s->{'startblock'} + $s->{'blocks'} - 1 );
             my @st  = &fdisk::device_status( $s->{'device'} );
-            my $use = &fdisk::device_status_link(@st);
-            push( @cols, &html_escape( $use || $text{'part_nouse'} ) );
+            push @cols, disk_status_link(@st) || $text{part_nouse};
             print &ui_columns_row( \@cols, \@tds );
         }
         print &ui_columns_end();
@@ -489,11 +448,11 @@ if ( $in{'debug'} ) {
     print
 "<div class='panel-heading'><h3 class='panel-title'>$text{'disk_debug_zfs_cache'}</h3></div>";
     print "<div class='panel-body'>";
-    print "<pre>Pools: " . join( ", ", keys %$zfs_pools ) . "\n\nDevices:\n";
+    print "<pre>Pools: " . html_escape(join(", ", keys %$zfs_pools)) . "\n\nDevices:\n";
     foreach my $device_id ( sort keys %$zfs_devices ) {
         next if $device_id =~ /^_debug_/;
         my $device_info = $zfs_devices->{$device_id};
-        print
+        print html_escape(
 "$device_id => Pool: $device_info->{'pool'}, Type: $device_info->{'vdev_type'}, Mirrored: "
           . ( $device_info->{'is_mirrored'} ? "Yes" : "No" )
           . ", RAIDZ: "
@@ -503,7 +462,7 @@ if ( $in{'debug'} ) {
           . ", Single: "
           . ( $device_info->{'is_single'} ? "Yes" : "No" )
           . ", Striped: "
-          . ( $device_info->{'is_striped'} ? "Yes" : "No" ) . "\n";
+          . ( $device_info->{'is_striped'} ? "Yes" : "No" ) . "\n");
     }
     print "</pre>";
     print "</div></div>";

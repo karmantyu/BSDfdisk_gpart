@@ -17,7 +17,7 @@ sub ReadParse {}
 sub error_setup {}
 sub error { die "$_[0]\n" }
 sub quote_path { $_[0] }
-sub has_command { $_[0] =~ /^(gpart|glabel|zpool|fstyp)$/ }
+sub has_command { $_[0] =~ /^(gpart|glabel|zpool|zfs|fstyp)$/ }
 sub html_escape { $_[0] }
 sub urlize { $_[0] }
 sub nice_size { "$_[0] bytes" }
@@ -34,6 +34,7 @@ sub ui_columns_row { join(' ', @{$_[0]}) . "\n" }
 sub ui_links_row { join(' ', @{$_[0]}) . "\n" }
 sub ui_form_start { "<form action='$_[0]'>" }
 sub ui_textbox { "$_[0]=[$_[1]]".($_[5] // '') }
+sub ui_checkbox { join ' ', @_ }
 my (%hidden, @calls, @logs, @writes, $locked, $backups);
 sub ui_hidden { $hidden{$_[0]} = $_[1]; return '' }
 sub lock_file { $locked = 1 }
@@ -115,6 +116,8 @@ LIST
         return $out;
     }
     return '' if $cmd eq 'zpool get bootfs 2>/dev/null';
+    return "storage\tfilesystem\nstorage/1\tfilesystem\n"
+        if $cmd eq 'zfs list -H -r -t filesystem,volume -o name,type storage 2>/dev/null';
     return "gptid/$uuid N/A da3p2\n" if $cmd =~ /^glabel status/;
     if ($cmd eq 'glabel dump /dev/da3s2 2>/dev/null') {
         return '' unless defined $geom_label;
@@ -255,6 +258,8 @@ like($busy_disk,qr/<summary style="background:#ffe0e0!important.*Advanced disk o
 like($busy_disk,qr{disabled>Destroy Partition Table</button>.*da3p2.*Active ZFS pool storage}s,'disabled action names the busy provider and pool');
 ok(!$hidden{operation},'no removal form on busy disk');
 $html = page('edit_slice');
+like($html,qr{Filesystems</th><td>1</td>.*Volumes \(zvols\)</th><td>0</td>}s,
+    'Edit Slice shows one child filesystem and no volumes');
 unlike($html,qr/expand\.cgi/,'no expansion when the pool has no spare capacity');
 like($html,qr/role="status".*Current size of ZFS pool storage is 25000000000000 bytes.*No additional capacity/,
     'Edit Slice shows the checked pool capacity even without alerts or expansion button');
@@ -267,6 +272,16 @@ unlike($html,qr/delete_slice\.cgi|resize\.cgi/,'override never enables other ope
 like($html,qr{disabled>Delete Slice</button>.*active ZFS pool storage},'explain active membership beside disabled deletion');
 like($html,qr/disabled>Resize ZFS Partition<\/button>.*There is no free space immediately after/,
     'explain missing growth space without submitting any form');
+{
+    # The final ZFS partition has a gap on its left, but no usable tail.
+    my $old = $tables;
+    $tables =~ s/40 1024 1 freebsd-boot \(512K\)/40 512 1 freebsd-boot (256K)\n  552 512 - free - (256K)/;
+    my $last = page('edit_slice');
+    like($last,qr{disabled>Resize ZFS Partition</button>.*\Q$text{pool_resize_before}\E}s,
+        'explain why the gap before the live ZFS partition cannot be used');
+    unlike($last,qr{action='resize\.cgi'},'no growth action when free space is only before the partition');
+    $tables = $old;
+}
 unlike(page('edit_slice',slice=>1),qr/change_slice_label\.cgi/,'boot label protected');
 like(page('edit_slice',slice=>1),qr/not recommended for boot slices/,'explain boot protection');
 like(page('edit_slice',slice=>1),qr{Delete Boot Partition</button>},'boot review available beside a busy sibling');
@@ -301,6 +316,22 @@ like($html,qr/bsd-action.*?flex-wrap:wrap;gap:\.45em 1em.*?ZFS datasets.*?overfl
         return $reply;
     };
     like(page('edit_slice'),qr/resize\.cgi.*?type="submit">Resize ZFS Partition/s,'active button with external bootfs and separate EFI disk');
+    {
+        my $prior_mode = $mode;
+        my $prior_signature = $signature;
+        ($mode,$signature) = ('r0w0e0','');
+        my $original = \&main::backquote_command;
+        local *main::backquote_command = sub {
+            if ($_[0] eq 'zdb -l /dev/da3p2 2>/dev/null') { $?=512; return '' }
+            return $original->(@_);
+        };
+        my $new = page('edit_slice');
+        like($new,qr/resize\.cgi.*before creating a pool.*pool\.cgi.*Create ZFS Pool/s,
+            'idle new GPT ZFS entry can grow before pool creation');
+        $signature = 'ufs';
+        unlike(page('edit_slice'),qr/resize\.cgi|action='pool\.cgi'/,'old UFS signature excludes the new partition actions');
+        ($mode,$signature) = ($prior_mode,$prior_signature);
+    }
     like(page('edit_slice'),qr/export_pool\.cgi.*?type="submit">Export ZFS Pool/s,'offer export for verified external pool');
     $tail = " labels = 0 1\nfailed to unpack label 2\nfailed to unpack label 3\n";
     my $partial = page('edit_slice');
@@ -411,7 +442,8 @@ $mode = 'r0w0e0';
     };
     my %args = (identity=>partition_identity($slice),free_def=>1,label=>'Archive',confirm_device=>'/dev/da3p2');
     for my $bad (@bad_labels, '', 'A' x 32) {
-        like(page('newfs',%args,label=>$bad),qr/1 to 31 characters/,'reject invalid UFS label before formatting');
+        my $expected = $bad =~ /[\x00-\x1f]/ ? $text{disk_bad_input} : $text{newfs_elabel};
+        like(page('newfs',%args,label=>$bad),qr/\Q$expected\E/,'reject invalid UFS label before formatting');
         ok(!@writes && !grep(/^newfs /,@calls),'no format command on invalid input');
     }
     like(page('newfs',%args),qr/UFS filesystem created and verified/,'verified GPT UFS result');
@@ -446,7 +478,8 @@ like(page('save_slice_label',%form,label=>'ES6'),qr/could not be read/,'unknown 
 is_deeply(\@writes,[],'no write after failed probe');
 $fail = '';
 for my $bad (@bad_labels, 'A' x 37) {
-    like(page('save_slice_label',%form,label=>$bad),qr/1 to 36 characters/,'reject invalid GPT label without trimming');
+    my $expected = $bad =~ /[\x00-\x1f]/ ? $text{disk_bad_input} : $text{slice_label_invalid};
+    like(page('save_slice_label',%form,label=>$bad),qr/\Q$expected\E/,'reject invalid GPT label without trimming');
     is_deeply([@writes,@logs,$backups],[0],'invalid GPT label causes no changes');
 }
 is($backups,0,'no backup for invalid input');
@@ -539,15 +572,20 @@ is($label,'ES5','no GPT ID or provider name substituted');
     like(page('fsck',%args),qr/no supported filesystem/i,'direct fsck requires a recognized filesystem');
     ok(!grep(/^fsck /,@calls),'no fsck on partition type alone');
     for $gpt_label ('da11p1','ELSO') {
-        like(page('newfs_form',%args),qr/UFS filesystem label = labelpattern="[^"]+" .*1 to 31 characters.*confirm_device.*background:#ffe0e0!important.*Create UFS Filesystem/s,
+        my $form = page('newfs_form',%args);
+        like($form,qr/UFS filesystem label = labelpattern="[^"]+" .*1 to 31 characters.*first_format 1 .*new partition.*0 required.*background:#ffe0e0!important.*Create UFS Filesystem/s,
             "format form for GPT label $gpt_label");
+        unlike($form,qr/confirm_device/,'first format does not require typing the path');
     }
     my %format=(%hidden,free_def=>1,label_def=>1,trim=>0);
-    like(page('newfs',%format),qr/full device path/,'format needs explicit confirmation');
+    like(page('newfs',%format),qr/Check the box/,'format needs explicit confirmation');
     $fs=undef;
-    like(page('newfs',%format,confirm_device=>$dev),qr/check the device with fstyp/i,'probe errors never authorize formatting');
+    like(page('newfs',%format,first_format=>1),qr/check the device with fstyp/i,'probe errors never authorize formatting');
+    $fs='ufs';
+    like(page('newfs',%format,first_format=>1),qr/full device path/,'new signature invalidates first format');
+    is_deeply(\@writes,[],'no overwrite of an existing UFS');
     $fs='';
-    like(page('newfs',%format,confirm_device=>$dev),
+    like(page('newfs',%format,first_format=>1),
         qr/UFS filesystem created and verified.*edit_slice.cgi\?device=\/dev\/da11&amp;slice=1#ufs-management'>Manage UFS Filesystem/s,
         'verified format links to management on the same slice');
     is_deeply(\@writes,["newfs $dev 2>&1"],'format exact device independent of label');
@@ -565,8 +603,15 @@ is($label,'ES5','no GPT ID or provider name substituted');
     $managed = page('edit_slice',%args);
     like($managed,qr/UFS already fills.*fsck\.cgi.*edit_mount\.cgi/s,'full-size UFS remains manageable');
     unlike($managed,qr/expand\.cgi/,'no unnecessary growth on full-size UFS');
-    $frags = 0;
-    like(page('edit_slice',%args),qr/size could not be verified.*fsck\.cgi/s,'unavailable size does not hide checking');
+    for my $count (0,262145) {
+        $frags = $count;
+        my $suspect = page('edit_slice',%args);
+        like($suspect,qr/UFS signature \(unverified\).*size could not be verified.*fsck\.cgi.*Reformat UFS/s,
+            'unreadable or oversized UFS metadata retains checking and reviewed reformat');
+        unlike($suspect,qr/expand\.cgi|edit_mount\.cgi/,'unverified signature cannot offer expansion or mount');
+        is(scalar(grep /^dumpfs /,@calls),1,'one superblock check per view');
+        like(page('newfs_form',%args),qr/confirm_device/,'residual UFS still needs path confirmation');
+    }
     $slice->{used} = 1;
     $managed = page('edit_slice',%args);
     like($managed,qr/Management actions are unavailable/,'explain read-only state');
@@ -577,5 +622,21 @@ is($label,'ES5','no GPT ID or provider name substituted');
     like(page('fsck',%repair),qr/full device path/,'repair requires confirmation');
     like(page('fsck',%repair,confirm_device=>$dev),qr/fixed/,'confirmed repair');
     is_deeply(\@writes,["fsck -t ufs -y $dev 2>&1"],'only repair uses -y');
+}
+{
+    no warnings qw(redefine once);
+    local *main::ui_alert_box = sub { "<div class='alert-$_[1]'>$_[0]</div>" };
+    local *main::html_escape = sub {
+        my $str = shift;
+        $str =~ s/&/&amp;/g;
+        $str =~ s/</&lt;/g;
+        return $str;
+    };
+    is(disk_result(1,'A & B'),"<div class='alert-success'>A &amp; B</div>",'success text escaped once');
+    eval { disk_error('A < B') };
+    like($@,qr/alert-danger'>A &lt; B</,'fatal message escaped in a danger alert');
+    like(page('smart',device=>'/dev/not-a-drive'),qr/alert-danger/,'reject invalid SMART target');
+    like(page('save_slice_label',label=>"A\0B"), qr/alert-danger/,'reject repeated fields');
+    is_deeply([@calls,@writes],[],'invalid scalar rejected before disk commands');
 }
 done_testing();

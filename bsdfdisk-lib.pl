@@ -7,6 +7,44 @@ foreign_require( "fdisk", "fdisk-lib.pl" );
 # Enabled with local() only in display scripts. Never retain device state
 # across requests, or reuse the display cache to authorize a write.
 our $bsdfdisk_reads;
+
+# All module forms use scalar, single-line fields. ReadParse joins repeated
+# keys with NUL. Never pass those values through to a command or a URL.
+sub read_disk_inputs {
+    ReadParse();
+    for my $key (keys %in) {
+        my $value = $in{$key} // '';
+        disk_error($text{disk_bad_input}) if $key =~ /[\x00-\x1f\x7f]/
+            || ref($value) || $value =~ /[\x00-\x1f\x7f]/;
+    }
+}
+
+# Accept plain text only, including any external command diagnostics.
+sub disk_result {
+    my ($success, $message) = @_;
+    my $safe = html_escape($message // '');
+    my $level = $success ? 'success' : 'danger';
+    my $box = defined(&ui_alert_box) ? ui_alert_box($safe, $level) : '';
+    return $box || $safe;
+}
+
+# Keep Webmin's fatal error handling, logging and lock cleanup.
+sub disk_error {
+    my ($message) = @_;
+    error(disk_result(0, $message));
+}
+
+# Webmin builds the link itself but inserts the status text and indexes
+# directly. Keep the link for known mount entries and escape the description.
+sub disk_status_link {
+    my @status = @_;
+    return '' unless @status;
+    $status[0] = html_escape($status[0]);
+    return $status[0] if ($status[1] // '') eq 'iscsi'
+        || grep { defined && !/\A(?:-1|[0-9]*)\z/ } @status[3,4];
+    return fdisk::device_status_link(@status);
+}
+
 sub disk_read {
     my ($cmd) = @_;
     return backquote_command($cmd) unless $bsdfdisk_reads;
@@ -239,7 +277,7 @@ sub _disk_devices {
         }
     }
 
-    return @disk_devices;
+    return grep { /\A[a-z]+[0-9]+\z/ } @disk_devices;
 }
 
 sub list_disks_partitions {
@@ -489,6 +527,10 @@ sub list_disks_partitions {
                     }
                     $diskinfo->{free} = _free_ranges(1, $diskinfo->{blocks}, $rows);
                 }
+                else {
+                    $diskinfo->{corrupt} = 1;
+                    $diskinfo->{fdisk_unreadable} = 1;
+                }
             }
         }
 
@@ -517,7 +559,7 @@ sub list_disks_partitions {
 # check_fdisk()  unchanged
 sub check_fdisk {
     if ( !has_command("fdisk") and !has_command("gpart") ) {
-        return text( 'index_efdisk', "<tt>fdisk</tt>", "<tt>gpart</tt>" );
+        return text('index_efdisk','fdisk','gpart');
     }
     return undef;
 }
@@ -812,7 +854,7 @@ sub _safe_uint {
 sub _safe_letter {
     my ($v) = @_;
     return undef unless defined $v;
-    return undef unless $v =~ /^[a-z]$/i;
+    return undef unless $v =~ /\A[a-z]\z/i;
     return lc($v);
 }
 
@@ -827,14 +869,14 @@ sub _fdisk_summary {
         next unless $line =~ /\S/;
         return unless $line =~ /^\h*([1-4]):\h+(\d+)\h+(\d+)\h+0x([a-f0-9]{1,2})\h+0x([a-f0-9]{1,2})\h*$/i;
         my ($n, $start, $size, $type, $flag) = ($1, $2, $3, hex($4), hex($5));
-        return if $seen{$n}++ || !$type || $type == 0xee || !$start || !$size
+        return if $seen{$n}++ || !$type || $type == 0xee || ($flag != 0 && $flag != 0x80) || !$start || !$size
           || $start + $size > $disk->{blocks};
         return if grep { $_->{startblock} < $start + $size
                       && $start < $_->{startblock} + $_->{blocks} } @slices;
         push @slices, { number => $n, startblock => $start, blocks => $size,
                         type => sprintf('%x', $type), active => ($flag & 0x80) ? 1 : 0 };
     }
-    if ($prefix =~ /(\d+) cyl (\d+) hd (\d+) sec\s*$/ && $2 && $3) {
+    if ($prefix =~ /(\d+)\h+cyl\h+(\d+)\h+hd\h+(\d+)\h+sec\s*$/ && $2 && $3) {
         @$disk{qw(cylinders heads sectors)} = ($1, $2, $3);
     }
     return \@slices;
@@ -858,18 +900,18 @@ sub _fdisk_type_code {
 
 sub _fdisk_apply_config {
     my ( $disk_device, $config_text ) = @_;
-    return "Missing disk device" unless defined $disk_device;
-    return "Missing fdisk config" unless defined $config_text;
+    return $text{disk_edevice} unless defined $disk_device;
+    return $text{fdisk_config} unless defined $config_text;
 
     my $tmp = &tempname();
     my $fh;
     if ( !open( $fh, ">", $tmp ) ) {
-        return "Failed to write fdisk config file: $!";
+        return $text{fdisk_config};
     }
     my $written = print $fh $config_text;
     unless ( close($fh) && $written ) {
         unlink($tmp);
-        return "Failed to write fdisk config";
+        return $text{fdisk_config};
     }
 
     # FreeBSD fdisk can silently round a requested start or length. Check
@@ -881,8 +923,8 @@ sub _fdisk_apply_config {
     my ($n, $type, $start, $size) = $config_text =~ /^p ([1-4]) (\d+) (\d+) (\d+)$/m;
     my $flag = $config_text =~ /^a [1-4]$/m ? '80' : '0';
     my $match = defined $n && defined $trial && ($type
-        ? $trial =~ /^$n: sysid $type\b[^\n]*\n\h+start $start, size $size\b[^\n]*, flag $flag\b/m
-        : $trial =~ /^$n: <UNUSED>$/m);
+        ? $trial =~ /^\h*$n:\h+sysid\h+$type\b[^\n]*\n\h+start\h+$start,\h+size\h+$size\b[^\n]*,\h+flag\h+(?:0x)?0*$flag\b/m
+        : $trial =~ /^\h*$n:\h+<UNUSED>\h*$/m);
     if ($status || !$match) {
         unlink($tmp);
         return $status && $trial ? $trial : $text{'fdisk_egeometry'};
@@ -890,7 +932,7 @@ sub _fdisk_apply_config {
     my $out = backquote_command("$cmd $target");
     my $failed = $?;
     unlink($tmp);
-    return $failed || !defined $out ? ($out || "fdisk failed") : undef;
+    return $failed || !defined $out ? ($out || $text{write_failed}) : undef;
 }
 
 sub _disklabel_cmd {
@@ -918,39 +960,39 @@ sub _disklabel_parts {
 
 sub _disklabel_read {
     my ($device) = @_;
-    return ( undef, "Missing device" ) unless defined $device;
+    return ( undef, $text{disk_edevice} ) unless defined $device;
     my $cmd = _disklabel_cmd();
-    return ( undef, "Missing bsdlabel/disklabel command" ) unless $cmd;
+    return ( undef, $text{fdisk_label_tool} ) unless $cmd;
     my $out = backquote_command( "$cmd " . quote_path($device) . " 2>&1" );
-    return ( undef, $out || "Cannot read disklabel" ) if $? || $out !~ /\S/;
+    return ( undef, $out || $text{fdisk_label_read} ) if $? || $out !~ /\S/;
     return ( $out, undef );
 }
 
 sub _disklabel_write_default {
     my ($device) = @_;
-    return "Missing device" unless defined $device;
+    return $text{disk_edevice} unless defined $device;
     my $cmd = _disklabel_cmd();
-    return "Missing bsdlabel/disklabel command" unless $cmd;
+    return $text{fdisk_label_tool} unless $cmd;
     my $out = backquote_command( "$cmd -w " . quote_path($device) . " 2>&1" );
-    return ($?) ? ($out || "Failed to write default disklabel") : undef;
+    return ($?) ? ($out || $text{fdisk_label_write}) : undef;
 }
 
 sub _disklabel_restore {
     my ( $device, $label_text ) = @_;
-    return "Missing device" unless defined $device;
-    return "Missing label text" unless defined $label_text;
+    return $text{disk_edevice} unless defined $device;
+    return $text{fdisk_config} unless defined $label_text;
     my $cmd = _disklabel_cmd();
-    return "Missing bsdlabel/disklabel command" unless $cmd;
+    return $text{fdisk_label_tool} unless $cmd;
 
     my $tmp = &tempname();
     my $fh;
     if ( !open( $fh, ">", $tmp ) ) {
-        return "Failed to write disklabel file: $!";
+        return $text{fdisk_config};
     }
     my $written = print $fh $label_text;
     unless ( close($fh) && $written ) {
         unlink($tmp);
-        return "Failed to write disklabel";
+        return $text{fdisk_config};
     }
 
     my $out = backquote_command(
@@ -958,7 +1000,7 @@ sub _disklabel_restore {
     );
     my $failed = $?;
     unlink($tmp);
-    return $failed ? ($out || "Failed to restore disklabel") : undef;
+    return $failed ? ($out || $text{fdisk_label_write}) : undef;
 }
 
 sub _disklabel_update_partition_line {
@@ -1030,7 +1072,7 @@ sub slice_free_ranges {
         return [] if $disk->{'corrupt'};
         return $disk->{'free'} || [];
     }
-    return [] unless ( $disk->{'scheme'} || '' ) eq 'MBR';
+    return [] if $disk->{corrupt} || ( $disk->{'scheme'} || '' ) ne 'MBR';
     my $gaps = _free_ranges( 1, $disk->{'blocks'}, $disk->{'slices'} );
     # Match the track start and cylinder end used by FreeBSD fdisk -f,
     # including when the user selects the maximum available length.
@@ -1089,17 +1131,17 @@ sub growth_request_method {
 # Resolve the selected device from a fresh disk list.
 sub growth_request_objects {
     my ($input) = @_;
-    ($input->{'device'} // '') =~ m{\A/dev/[a-z]+[0-9]+\z} or error($text{'disk_edevice'});
-    ($input->{'slice'} // '') =~ /\A[1-9][0-9]*\z/ or error($text{'slice_egone'});
+    ($input->{'device'} // '') =~ m{\A/dev/[a-z]+[0-9]+\z} or disk_error($text{'disk_edevice'});
+    ($input->{'slice'} // '') =~ /\A[1-9][0-9]*\z/ or disk_error($text{'slice_egone'});
     my ($disk) = grep { $_->{'device'} eq $input->{'device'} } list_disks_partitions()
-      or error($text{'disk_egone'});
+      or disk_error($text{'disk_egone'});
     my ($slice) = grep { $_->{'number'} eq $input->{'slice'} } @{ $disk->{'slices'} }
-      or error($text{'slice_egone'});
+      or disk_error($text{'slice_egone'});
     my $part;
     if (exists $input->{'part'}) {
-        ($input->{'part'} // '') =~ /\A[abdefgh]\z/ or error($text{'part_egone'});
+        ($input->{'part'} // '') =~ /\A[abdefgh]\z/ or disk_error($text{'part_egone'});
         ($part) = grep { $_->{'letter'} eq $input->{'part'} } @{ $slice->{'parts'} }
-          or error($text{'part_egone'});
+          or disk_error($text{'part_egone'});
     }
     return ($disk, $slice, $part);
 }
@@ -1132,16 +1174,19 @@ sub growth_partition {
 
 # Growth only. Keep the start fixed and never consume a gap before the target.
 sub growth_target {
-    my ( $disk, $slice, $part, $pool ) = @_;
+    my ( $disk, $slice, $part, $pool, $candidate ) = @_;
     my $plan = growth_partition(@_) or return;
     my $target = $plan->{'target'};
     my $zfs = !$part && $target->{'type'} eq 'freebsd-zfs' && $pool && !$pool->{'group'};
+    my $empty_zfs = !$part && !$pool && $target->{type} eq 'freebsd-zfs'
+        && $candidate && $candidate->{empty} && $candidate->{uuid} && $candidate->{action} eq 'create';
     return if $target->{'used'} && !$zfs;
-    return unless $zfs || $target->{'type'} eq 'freebsd-ufs'
+    return unless $zfs || $empty_zfs || $target->{'type'} eq 'freebsd-ufs'
       || ( !$part && $target->{'type'} =~ /\A(?:linux-data|ms-basic-data)\z/ );
     my ( undef, $after ) = adjacent_space($part ? $slice : $disk, $target);
     return unless $after > 0;
     $plan->{'max'} = $target->{'blocks'} + $after;
+    $plan->{empty_zfs} = $candidate->{uuid} if $empty_zfs;
     return $plan;
 }
 
@@ -1193,8 +1238,12 @@ sub checked_provider {
 sub growth_provider {
     my ($plan, $blocks) = @_;
     my $info = checked_provider($plan, $blocks) or return;
-    # ZFS growth requires an open provider and a separate pool check.
-    if ($plan->{'target'}{'type'} eq 'freebsd-zfs') {
+    # An unused GPT ZFS entry must still be the same idle provider.
+    if ($plan->{empty_zfs}) {
+        return unless ($info->{mode} // '') eq 'r0w0e0'
+            && ($info->{rawuuid} // '') eq $plan->{empty_zfs};
+    }
+    elsif ($plan->{'target'}{'type'} eq 'freebsd-zfs') {
         return unless ($info->{'mode'} // '') =~ /\Ar[1-9]\d*w[1-9]\d*e\d+\z/;
     }
     else {
@@ -1346,7 +1395,7 @@ sub zfs_disk_label {
 
 # Discover only on the selected partition. Match the pool GUID as a string.
 sub zfs_pool_candidate {
-    my ($disk,$slice) = @_;
+    my ($disk,$slice,$create_only) = @_;
     local $ENV{'LC_ALL'} = 'C';
     return unless $slice->{type} eq 'freebsd-zfs' && has_command('zpool')
       && has_command('fstyp') && !is_boot_partition($slice,$disk->{mounts}) && !$slice->{used};
@@ -1354,11 +1403,12 @@ sub zfs_pool_candidate {
     return unless $provider->{mode} eq 'r0w0e0';
     my $dev = $slice->{device};
     my $label = zfs_disk_label($dev) or return;
+    return if $create_only && !$label->{empty};
     my $q = quote_path($dev);
     my $fs = backquote_command("fstyp -u $q 2>&1");
     my $rc = $?;
     if ($label->{empty}) {
-        return unless $rc == 256 && $fs =~ /\A(?:fstyp: )?\Q$dev\E: filesystem not recognized\s*\z/;
+        return unless $rc == 256 && defined $fs && $fs =~ /\A(?:fstyp: )?\Q$dev\E: filesystem not recognized\s*\z/;
         $label->{action} = 'create';
     }
     else {
@@ -1626,16 +1676,16 @@ sub creation_end {
     my $unit = $input->{'unit'} // 'end';
     my $start = $input->{'start'};
     if ($unit eq 'end') {
-        error($text{'size_invalid'}) if length($input->{'length'} // '');
+        disk_error($text{'size_invalid'}) if length($input->{'length'} // '');
         return $input->{'end'};
     }
     if ($unit eq 'max') {
         foreach my $gap (@$free) {
             return $gap->[1]-1 if $start >= $gap->[0] && $start < $gap->[1];
         }
-        error($text{'nslice_eoccupied'});
+        disk_error($text{'nslice_eoccupied'});
     }
-    my $len = size_in_blocks($input->{'length'},$unit,$ss) or error($text{'size_invalid'});
+    my $len = size_in_blocks($input->{'length'},$unit,$ss) or disk_error($text{'size_invalid'});
     return $start + $len - 1;
 }
 
@@ -1717,28 +1767,33 @@ sub new_partition_defaults {
 # One file per provider so each gpart dump keeps its native format.
 sub table_backup_dir { return "$module_config_directory/table-backups" }
 
-sub table_backup_names {
+sub table_backup_catalog {
     my $dir = table_backup_dir();
-    return () if -l $dir;
-    opendir(my $dh, $dir) or return ();
-    my @names;
+    return {} if -l $dir;
+    opendir(my $dh, $dir) or return {};
+    my %catalog;
     my $stamp = qr/[0-9]{14}-[0-9]+-[0-9]+/;
     my $file = qr/[a-z]+[0-9]+(?:[sp][0-9]+)?\.(?:gpart|bsdlabel|fdisk)/;
     for my $name (readdir $dh) {
         next if -l "$dir/$name";
         # Older installations have flat files. New sets are published together.
         if ($name =~ /\A$stamp-$file\z/ && -f "$dir/$name") {
-            push @names, $name;
+            $catalog{$name} = [$name];
         }
         elsif ($name =~ /\A$stamp\z/ && -d "$dir/$name") {
             opendir(my $set,"$dir/$name") or next;
-            push @names, map { "$name/$_" }
+            my @members = map { "$name/$_" }
                 grep { /\A$file\z/ && !-l "$dir/$name/$_" && -f "$dir/$name/$_" } readdir $set;
             closedir $set;
+            $catalog{$_} = \@members for @members;
         }
     }
     closedir $dh;
-    return sort { $b cmp $a } @names;
+    return \%catalog;
+}
+
+sub table_backup_names {
+    return sort { $b cmp $a } keys %{table_backup_catalog()};
 }
 
 sub backup_partition_tables {
@@ -1769,7 +1824,7 @@ sub backup_partition_tables {
         elsif ($table == $disk) {
             $ext = 'fdisk';
             $data = backquote_command('fdisk -s ' . quote_path($table->{'device'}) . ' 2>/dev/null');
-            return $fail if $? || !$data;
+            return $fail if $? || !_fdisk_summary($data, {blocks=>$disk->{blocks}});
         }
         else {
             $ext = 'bsdlabel';
@@ -1802,13 +1857,16 @@ sub backup_partition_tables {
 # Work only with complete, published sets in the module's private directory.
 # A legacy flat backup can be deleted individually but not restored.
 sub table_backup_set {
-    my ($file) = @_;
+    my ($file,$catalog) = @_;
     my $dir = table_backup_dir();
-    my @files = table_backup_names();
-    return unless grep { $_ eq $file } @files;
+    $catalog ||= table_backup_catalog();
+    return if -l $dir || !exists $catalog->{$file};
     my ($set) = $file =~ m{\A([^/]+)/};
-    my @names = $set ? grep { m{\A\Q$set\E/} } @files : ($file);
+    my @names = @{$catalog->{$file}};
     if ($set) {
+        return if -l "$dir/$set";
+        my ($base) = $file =~ m{/([a-z]+[0-9]+)};
+        return if grep { !m{\A\Q$set/$base\E(?:[sp][0-9]+)?\.} } @names;
         push @names,"$set/.geometry" if -f "$dir/$set/.geometry";
         opendir my $dh,"$dir/$set" or return;
         my @all = grep { $_ ne '.' && $_ ne '..' } readdir $dh;
@@ -1834,9 +1892,38 @@ sub table_backup_digest {
     return Digest::SHA::sha256_hex(join "\0", map { $_,Digest::SHA::sha256_hex($data->{$_}) } sort keys %$data);
 }
 
+# Match the exact provider, not a disk prefix. PID and serial disambiguate
+# names but cannot establish which of two saves in one second came first.
+sub table_backup_delete_plan {
+    my ($file,$older) = @_;
+    my $catalog = table_backup_catalog();
+    my $anchor = table_backup_set($file,$catalog) or return;
+    my ($utc,$provider) = $file =~ m{\A([0-9]{14})-\d+-\d+[-/]([a-z]+\d+(?:[sp]\d+)?)\.} or return;
+    my @targets = ($file);
+    if ($older) {
+        @targets = sort grep {
+            m{\A([0-9]{14})-\d+-\d+[-/]\Q$provider\E\.} && $1 lt $utc
+        } keys %$catalog;
+    }
+    my @items;
+    my %seen;
+    my $anchor_digest = table_backup_digest($anchor);
+    for my $target (@targets) {
+        my ($set) = split m{/},$target;
+        next if $seen{$set}++;
+        my $data = $older ? table_backup_set($target,$catalog) : $anchor;
+        return unless $data;
+        push @items,{file=>$target, names=>[sort keys %$data],
+            digest=>$older ? table_backup_digest($data) : $anchor_digest};
+    }
+    my $snapshot = Digest::SHA::sha256_hex(join "\0", $file, $anchor_digest,
+        ($older ? 'older' : 'single'), map { $_->{digest} } @items);
+    return {snapshot=>$snapshot,items=>\@items,provider=>$provider,catalog=>$catalog};
+}
+
 sub delete_table_backup {
-    my ($file,$snapshot) = @_;
-    my $data = table_backup_set($file);
+    my ($file,$snapshot,$catalog) = @_;
+    my $data = table_backup_set($file,$catalog);
     return $text{backup_changed} unless $data && table_backup_digest($data) eq $snapshot;
     my $dir = table_backup_dir();
     # Unpublish the complete set before removing any member.
@@ -2014,14 +2101,14 @@ sub disk_access {
 }
 
 sub require_disk_access {
-    disk_access($_[0]) or error($text{disk_denied});
+    disk_access($_[0]) or disk_error($text{disk_denied});
 }
 
 sub begin_disk_write {
-    ($ENV{'REQUEST_METHOD'} // '') eq 'POST' or error($text{'write_post'});
+    ($ENV{'REQUEST_METHOD'} // '') eq 'POST' or disk_error($text{'write_post'});
     require_disk_access($_[0] || 'partitions');
     # Webmin releases request locks on error.
-    lock_file("$module_config_directory/resize") or error($text{'write_busy'});
+    lock_file("$module_config_directory/resize") or disk_error($text{'write_busy'});
 }
 
 sub end_disk_write {
@@ -2082,6 +2169,21 @@ sub confirm_device_field {
     my ($path) = @_;
     return '<label>' . html_escape(text('pool_type_device',$path)) . ' ' .
         ui_textbox('confirm_device','',32,0,undef,'autocomplete="off" required') . '</label>';
+}
+
+# An explicit "not recognized" is not proof of empty media. Only the
+# operator can confirm that no old data needs to be kept. Probe failures
+# and recognized signatures must never take this shortcut.
+sub first_format_confirmation {
+    my ($path) = @_;
+    return ui_checkbox('first_format',1,html_escape(text('format_first',$path)),0,'required');
+}
+
+sub format_target_confirmed {
+    my ($input,$path,$fs) = @_;
+    return 0 unless defined $fs && length($path // '');
+    return $input->{confirm_device} eq $path if defined $input->{confirm_device};
+    return $fs eq '' && is_using_gpart() && ($input->{first_format} // '') eq '1';
 }
 
 # The regular slice writer continues to reject boot partitions. Only the
@@ -2317,7 +2419,7 @@ sub delete_partition {
             offset     => 0,
             fstype     => 'unused',
         );
-        return "Failed to update disklabel" unless defined $new_label;
+        return $text{fdisk_label_write} unless defined $new_label;
         my $err = _disklabel_restore( $slice->{'device'}, $new_label );
         return $err if $err;
         return undef;
@@ -2440,7 +2542,7 @@ sub save_partition {
             offset     => $sb,
             fstype     => $part->{'type'},
         );
-        return "Failed to update disklabel" unless defined $new_label;
+        return $text{fdisk_label_write} unless defined $new_label;
         my $err = _disklabel_restore( $slice->{'device'}, $new_label );
         return $err if $err;
         return undef;
@@ -2521,7 +2623,7 @@ sub create_partition {
         offset     => $start_rel,
         fstype     => $part->{'type'},
     );
-    return "Failed to update disklabel" unless defined $new_label;
+    return $text{fdisk_label_write} unless defined $new_label;
 
     $err = _disklabel_restore( $slice->{'device'}, $new_label );
     return $err if $err;
@@ -2822,11 +2924,15 @@ sub filesystem_signature {
 }
 
 sub gpt_filesystem_display {
-    my ($part, $member) = @_;
+    my ($part, $member, $disk) = @_;
     my $fs = $member ? 'zfs' : filesystem_signature($part->{'device'});
     my $declared = $part->{'type'};
     $declared =~ s/^freebsd-//;
     my $name = filesystem_name($fs);
+    if ($disk && ($fs // '') eq 'ufs' && $declared eq 'ufs' && !$part->{used}) {
+        my $plan = growth_partition($disk,$part);
+        $name = $text{ufs_signature} if $plan && !ufs_view_info($plan);
+    }
     $name .= ' (GPT: ' . uc($declared) . ')' if $declared =~ /\A(?:ufs|zfs)\z/ && ($fs // '') ne $declared;
     return ($fs, $name);
 }
@@ -2979,8 +3085,27 @@ sub writable_pool_guid {
 sub verify_create_pool {
     my ($pool,$form) = @_;
     my $guid = writable_pool_guid($pool);
-    error($text{pool_changed}) unless $guid && ($form->{parent} // '') eq $pool
+    disk_error($text{pool_changed}) unless $guid && ($form->{parent} // '') eq $pool
         && ($form->{pool_guid} // '') eq $guid;
+}
+
+sub valid_dataset_leaf {
+    my ($pool,$name) = @_;
+    return defined($name) && length("$pool/$name") <= 255
+        && $name =~ /\A[A-Za-z0-9_][A-Za-z0-9_.:-]*\z/ && $name !~ /\.\./;
+}
+
+# Compare the requested size and reservation in bytes without floating point
+# rounding at the upper end of the ZFS size range.
+sub zvol_bytes {
+    my ($value) = @_;
+    return unless defined $value && $value =~ /\A([0-9]{1,20})(?:\.([0-9]{1,18}))?([KMGTP]?)\z/i;
+    my ($whole,$fraction,$unit) = ($1,$2 // '',uc $3);
+    require Math::BigInt;
+    my $bytes = Math::BigInt->new($whole.$fraction)->blsft(10 * index(' KMGTP',$unit));
+    $bytes->bdiv(Math::BigInt->new(10)->bpow(length($fraction)));
+    return if $bytes->is_zero() || $bytes->bcmp('18446744073709551615') > 0;
+    return $bytes;
 }
 
 sub zfs_form_url {
@@ -2995,23 +3120,34 @@ sub zfs_form_url {
 sub zfs_create_result {
     my ($url, $title, $message, $err) = @_;
     return redirect($url) unless defined $err;
-    ui_print_header(undef, $title, '');
-    print '<p>', html_escape($message), '</p><pre>', html_escape($err), '</pre>';
+    ui_print_header(undef, $title, '', "intro");
+    print disk_result(0,$message), '<pre>', html_escape($err), '</pre>';
     ui_print_footer($url, $text{'pool_datasets'});
 }
 
 # FreeBSD NFSv4 ACLs. Only extend the three unambiguous base allow
 # entries. A deny ACE must never become an inheritable allow ACE.
 sub apply_acl_inheritance {
-    my ($dataset) = @_;
-    return $text{ds_acl_missing} unless has_command('getfacl') && has_command('setfacl');
+    my ($dataset, $skipped) = @_;
+    local $ENV{LC_ALL} = 'C';
     my $ds = quote_path($dataset);
-    my $props = backquote_command("zfs get -H -o property,value acltype,mounted,mountpoint $ds 2>&1");
+    my $props = backquote_command("zfs get -H -o property,value acltype,canmount,mounted,mountpoint $ds 2>&1");
     return $text{acl_probe}.' '.($props // '') if $? || !defined $props;
-    my %values = $props =~ /^(acltype|mounted|mountpoint)\t([^\r\n]+)$/mg;
+    my %values = $props =~ /^(acltype|canmount|mounted|mountpoint)\t([^\r\n]+)\r?$/mg;
+    return $text{acl_probe} unless keys(%values) == 4;
+    # A stale form may still request :fd on a deliberately unmounted child.
+    # Never mount it or change the directory underneath its mount point.
+    my $mp = $values{mountpoint};
+    if ($skipped && ($mp =~ /\A(?:none|legacy)\z/
+            || $values{canmount} =~ /\A(?:off|noauto)\z/
+            || $values{acltype} =~ /\A(?:off|posix|posixacl)\z/)) {
+        $$skipped = 1;
+        return undef;
+    }
     return $text{acl_type} unless ($values{acltype} // '') eq 'nfsv4';
-    my $mp = $values{mountpoint} // '';
-    return $text{acl_mount} unless ($values{mounted} // '') eq 'yes' && $mp =~ m{\A/[^\r\n]+\z};
+    return $text{acl_mount} unless $values{canmount} eq 'on'
+        && $values{mounted} eq 'yes' && $mp =~ m{\A/[^\r\n]+\z};
+    return $text{ds_acl_missing} unless has_command('getfacl') && has_command('setfacl');
     my $mounts = backquote_command('zfs mount 2>&1');
     return $text{acl_mount} unless !$? && defined $mounts && $mounts =~ /^\Q$dataset\E\h+\Q$mp\E\h*$/m;
     my $path = quote_path($mp);
@@ -3070,6 +3206,21 @@ sub get_check_filesystem_command {
         : "fsck -t $fstype $option $qdev";
 }
 
+# fstyp can still see an earlier filesystem at a reused starting block.
+# Share the superblock check within the view, never with a write request.
+sub ufs_view_info {
+    my ($plan) = @_;
+    return unless $plan->{sectorsize} && has_command('dumpfs');
+    my $target = $plan->{target};
+    my $capacity = $target->{blocks} * $plan->{sectorsize};
+    my $key = "ufs:$target->{device}:$capacity";
+    return $bsdfdisk_reads->{$key} if $bsdfdisk_reads && exists $bsdfdisk_reads->{$key};
+    local $ENV{LC_ALL} = 'C';
+    my $info = ufs_growth_info($target->{device}, $capacity);
+    $bsdfdisk_reads->{$key} = $info if $bsdfdisk_reads;
+    return $info;
+}
+
 # Keep operations on an existing UFS separate from destructive formatting.
 sub show_ufs_management {
     my ($disk, $slice, $part, $editable, $hiddens, $st, $return_url) = @_;
@@ -3077,11 +3228,7 @@ sub show_ufs_management {
     return 0 unless $target->{type} eq 'freebsd-ufs'
         && (filesystem_signature($target->{device}) // '') eq 'ufs';
     my $plan = growth_partition($disk, $slice, $part);
-    my $info;
-    if ($editable && $plan && $plan->{sectorsize} && has_command('dumpfs')) {
-        local $ENV{LC_ALL} = 'C';
-        $info = ufs_growth_info($target->{device}, $target->{blocks} * $plan->{sectorsize});
-    }
+    my $info = $editable && $plan ? ufs_view_info($plan) : undef;
     print '<section id="ufs-management">', ui_hr(), '<h4>',html_escape($text{ufs_manage}),'</h4>';
     if ($info) {
         print ui_table_start(html_escape($target->{device}), undef, 2);
@@ -3093,9 +3240,10 @@ sub show_ufs_management {
         print ui_table_end();
     }
     if ($editable) {
-        print '<p>',html_escape($text{ufs_size_unknown}),'</p>' if $plan && !$info;
-        print expansion_button('ufs', $hiddens) if $plan && (!$info || $info->{extra});
-        show_existing_filesystem_buttons($hiddens, $st, $target, $return_url);
+        my $unverified = $plan && !$info;
+        print '<p role="alert"><strong>',html_escape($text{ufs_size_unknown}),'</strong></p>' if $unverified;
+        print expansion_button('ufs', $hiddens) if $info && $info->{extra};
+        show_existing_filesystem_buttons($hiddens, $st, $target, $return_url, $unverified);
     }
     else {
         print '<p>',html_escape($text{ufs_busy}),'</p>';
@@ -3125,7 +3273,7 @@ sub show_filesystem_buttons {
 }
 
 sub show_existing_filesystem_buttons {
-    my ($hiddens, $st, $object, $return_url) = @_;
+    my ($hiddens, $st, $object, $return_url, $check_only) = @_;
     if ( $return_url && $return_url !~ m{^/} ) {
         $return_url = "/$module_name/$return_url";
     }
@@ -3140,6 +3288,7 @@ sub show_existing_filesystem_buttons {
         print disk_action( "fsck.cgi", $text{'part_fsck'},
             $text{'part_fsckdesc'}, $hiddens );
     }
+    return if $check_only;
     if ( !@$st ) {
         my $preferred_dev = preferred_device_path( $object->{'device'} );
         if (   $object->{'type'} eq 'swap'
@@ -3460,20 +3609,45 @@ HTML
         body=>ui_stats(\@tiles,{small=>1,shape=>'rounded'}),footer=>$footer});
 }
 
+# Match the datasets tab: count all descendants, excluding the pool root.
+sub zfs_dataset_counts {
+    my ($pool) = @_;
+    return unless defined $pool && $pool =~ /\A[A-Za-z][A-Za-z0-9_.:-]*\z/ && has_command('zfs');
+    my $out = disk_read('zfs list -H -r -t filesystem,volume -o name,type ' .
+                        quote_path($pool) . ' 2>/dev/null');
+    return if $? || !defined $out;
+    my %counts = (filesystem => 0, volume => 0);
+    my $roots = 0;
+    for my $line (split /\r?\n/, $out) {
+        if ($line eq "$pool\tfilesystem") {
+            $roots++;
+            next;
+        }
+        return unless $line =~ m{\A\Q$pool\E/[^\t\@#]+\t(filesystem|volume)\z};
+        $counts{$1}++;
+    }
+    return unless $roots == 1;
+    return @counts{qw(filesystem volume)};
+}
+
 sub zfs_member_summary {
     my ($disk,$device,$m) = @_;
     return '' unless $m;
     return ui_alert_box($text{zfs_ambiguous},'warning') if $m->{ambiguous};
     my $signal = sub { !defined $_[0] ? 'unknown' : $_[0] eq 'ONLINE' ? 'good'
                        : $_[0] =~ /^(FAULTED|UNAVAIL|OFFLINE)$/ ? 'bad' : 'warn' };
-    my @fields = (['status_pool',$m->{health},$signal->($m->{health})],
+    my ($filesystems, $volumes) = zfs_dataset_counts($m->{pool});
+    my @status = (['status_pool',$m->{health},$signal->($m->{health})],
                   ['status_member',$m->{state},$signal->($m->{state})],
-                  ['status_role',join(' / ',grep { defined && length } @$m{qw(vdev_type vdev_group)})]);
+                  ['status_role',join(' / ',grep { defined && length } @$m{qw(vdev_type vdev_group)})],
+                  ['status_filesystems',$filesystems]);
+    my @counters;
     for my $key (qw(read write cksum)) {
         my $n = $m->{$key};
         $n = undef unless defined $n && $n =~ /\A\d+(?:\.\d+)?[KMGTPE]?\z/;
-        push @fields, ["status_$key",$n,defined $n && $n ne '0' ? 'bad' : undef];
+        push @counters, ["status_$key",$n,defined $n && $n ne '0' ? 'bad' : undef];
     }
+    push @counters, ['status_volumes',$volumes];
     my @paths = ($m->{path} && $m->{path} ne $device ? ($m->{path}) : (),$device,$disk);
     my $foot = '<code>'.join(' &rarr; ',map { html_escape($_) } @paths).'</code>';
     if (my $scan = $m->{scan}) {
@@ -3499,7 +3673,7 @@ sub zfs_member_summary {
 </style>
 HTML
     $html .= '<section class="bsd-pool"><div class="bsd-title">ZFS &middot; '.zfs_detail_name($m->{pool}).'</div><div class="bsd-tables">';
-    for my $group ([@fields[0..2]],[@fields[3..5]]) {
+    for my $group (\@status, \@counters) {
         $html .= '<table><tbody>';
         for my $field (@$group) {
             my ($key,$val,$signal) = @$field;
@@ -3836,6 +4010,121 @@ sub verified_disk_media {
     return $g;
 }
 
+sub geom_access_style {
+    return <<'HTML';
+<style>
+button.bsd-access-info {
+    all: unset !important;
+    color: #2772bb !important;
+    cursor: help !important;
+    padding-inline: .2em !important;
+}
+button.bsd-access-info:focus-visible { outline: 2px solid currentColor !important; }
+#bsd-access-help {
+    display: none;
+    box-sizing: border-box;
+    width: min(34em, calc(100vw - 2rem));
+    padding: .8em 1em;
+    border: 1px solid #8794a5;
+    border-radius: .5em;
+    box-shadow: 0 .25em 1em #0002;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+}
+#bsd-access-help:popover-open { display: block; }
+</style>
+HTML
+}
+
+sub geom_access_mode {
+    my ($raw) = @_;
+    $raw //= '';
+    my $code = length($raw) ? ' <code>'.html_escape($raw).'</code>' : '';
+    return html_escape($text{disk_unknown}).$code unless $raw =~ /\Ar(\d+)w(\d+)e(\d+)\z/;
+    my ($read,$write,$exclusive) = ($1,$2,$3);
+    my $busy = $read || $write || $exclusive;
+    my $label = $busy ? text('disk_access_counts',$read,$write,$exclusive) : $text{disk_idle};
+    my $color = $busy ? '#cb8300' : '#258251';
+    my $help = html_escape($text{disk_access_help});
+    # Authentic styles details/summary as full-width section headers.
+    # Keep the value inline and the opened help outside the table layout.
+    my $mode = html_escape($text{disk_mode});
+    return qq{<span title="$help"><span aria-hidden="true" style="color:$color">&#9679;</span> }.
+        html_escape($label).$code.
+        qq{ <button type="button" class="bsd-access-info" popovertarget="bsd-access-help" }.
+        qq{aria-label="$mode" aria-describedby="bsd-access-help">&#9432;</button></span>}.
+        qq{<span id="bsd-access-help" popover="auto">$help</span>};
+}
+
+# daN alone identifies a direct access device, not its transport. Match
+# the exact peripheral and its own CAM bus, even with multiple USB drives.
+sub usb_media_type {
+    my ($device,$g) = @_;
+    my $name = disk_name($device);
+    return unless $name =~ /\Ada\d+\z/;
+    my $flash = ($g->{descr} // '') =~ /\b(?:DataTraveler\w*|USB\s+Flash\s+(?:Disk|Drive)|Cruzer\w*|JetFlash\w*|FlashDisk|Pen\s*Drive)\b/i;
+    return $text{disk_usb_flash} if $flash && !($g->{rotationrate} // 0);
+    return unless has_command('camcontrol');
+    local $ENV{LC_ALL} = 'C';
+    my $out = disk_read('camcontrol devlist -v 2>/dev/null');
+    return if $? || !defined $out;
+    my %usb;
+    for (split /\n/, $out) {
+        $usb{$1} = 1 if /^\s*(scbus\d+)\s+on\s+(?:umass-sim|uas)\d+\b/;
+        next unless /\bat (scbus\d+) target \d+ lun \d+\s+\(([^()]*)\)\s*$/;
+        my ($bus,$devices) = ($1,$2);
+        return $text{disk_usb} if $usb{$bus} && grep { $_ eq $name } split /\s*,\s*/, $devices;
+    }
+    return;
+}
+
+# Read the capability only for the disk being viewed. A missing response
+# (common with USB bridges) gives no evidence for or against support.
+sub geom_detail_rows {
+    my ($device,$g) = @_;
+    my $trim = $g->{candelete};
+    my $rate = $g->{rotationrate};
+    if (!defined($trim) && has_command('diskinfo')) {
+        local $ENV{LC_ALL} = 'C';
+        my $out = disk_read('diskinfo -v '.quote_path(disk_name($device)).' 2>/dev/null');
+        if (!$? && defined $out) {
+            $trim = lc($1) eq 'yes' ? 1 : 0
+                if $out =~ /^\h*(Yes|No)\h+#\h*TRIM\/UNMAP support\h*$/im;
+            $rate //= $1 if $out =~ /^\h*(\d+)\h+#\h*Rotation rate in RPM\h*$/im;
+        }
+    }
+    my $media = !defined($rate) ? $text{disk_unknown}
+              : $rate == 0 ? $text{disk_nonrotating} : "$rate $text{disk_rpm}";
+    my $usb = usb_media_type($device,$g);
+    if ($usb) {
+        $media = defined($rate) && ($rate > 0 || $usb eq $text{disk_usb})
+            ? "$text{disk_usb} ($media)" : $usb;
+    }
+    my $support = !defined($trim) ? $text{disk_unknown}
+                : $trim ? $text{disk_supported} : $text{disk_unsupported};
+    my $value = sub {
+        my ($key) = @_;
+        return html_escape(length($g->{$key} // '') ? $g->{$key} : $text{disk_unknown});
+    };
+    my $bytes = sub {
+        my ($n) = @_;
+        return defined($n) ? "$n $text{disk_bytes}" : $text{disk_unknown};
+    };
+    my $stripe = $g->{stripesize} || $g->{stripeoffset};
+    # Authentic distributes the first half of the fields to the left column.
+    return ui_table_row($text{disk_mediasize}, $value->('mediasize'))
+         . ui_table_row($text{disk_sectorsize}, $bytes->($g->{sectorsize}))
+         . ui_table_row($text{disk_mode}, geom_access_mode($g->{mode}))
+         . ui_table_row($text{disk_rotationrate}, html_escape($media))
+         . ($stripe ? ui_table_row($text{disk_stripesize}, $bytes->($g->{stripesize})) : '')
+         . ui_table_row($text{disk_ident}, $value->('ident'))
+         . ui_table_row($text{disk_lunid}, $value->('lunid'))
+         . ui_table_row($text{disk_descr}, $value->('descr'))
+         . ui_table_row($text{disk_trim}, html_escape($support))
+         . ($stripe ? ui_table_row($text{disk_stripeoffset}, $bytes->($g->{stripeoffset})) : '');
+}
+
 sub get_detailed_disk_info {
     my ($device) = @_;
     my $info = {};
@@ -3863,8 +4152,11 @@ sub get_detailed_disk_info {
         elsif ( $line =~ /^\s+Mode:\s+(.*)/ ) {
             $info->{'mode'} = $1;
         }
-        elsif ( $line =~ /^\s+rotationrate:\s+(\d+)/ ) {
+        elsif ( $line =~ /^\s+rotationrate:\s+(\d+)\s*$/i ) {
             $info->{'rotationrate'} = $1;
+        }
+        elsif ( $line =~ /^\s+candelete:\s+(0|1|yes|no|true|false)\s*$/i ) {
+            $info->{candelete} = $1 =~ /^(?:1|yes|true)$/i ? 1 : 0;
         }
         elsif ( $line =~ /^\s+ident:\s+(.*)/ ) {
             $info->{'ident'} = $1;
@@ -3891,7 +4183,7 @@ sub initialize_slice {
         my $cmd = "gpart create -s BSD " . quote_path($prov) . " 2>&1";
         my $out = backquote_command($cmd);
         if ( $? != 0 ) {
-            return "Failed to initialize slice: $out";
+            return "$text{fdisk_label_write} $out";
         }
         $slice->{'scheme'} = 'BSD';
         return undef;
@@ -3900,7 +4192,7 @@ sub initialize_slice {
     # Legacy disklabel (no gpart): create a default BSD label on the slice
     # device (e.g. /dev/da0s1) if missing.
     my $dev = $slice->{'device'};
-    return "Missing slice device" unless $dev;
+    return $text{disk_edevice} unless $dev;
 
     if ( !defined $read_error ) {
         ( undef, $read_error ) = _disklabel_read($dev);
@@ -3910,7 +4202,7 @@ sub initialize_slice {
     return $read_error unless $read_error =~ /:\s*no valid label found\s*\z/i;
 
     my $werr = _disklabel_write_default($dev);
-    return "Failed to initialize slice: $werr" if $werr;
+    return "$text{fdisk_label_write} $werr" if $werr;
     return undef;
 }
 

@@ -61,6 +61,11 @@ ok(grep($_ eq $old,table_backup_names()),'existing backups remain accessible');
     my @legacy = table_backup_names();
     ok(grep(m{/da1\.fdisk$}, @legacy), 'legacy MBR summary saved');
     ok(grep(m{/da1s1\.bsdlabel$}, @legacy), 'legacy nested BSD label saved');
+    local *main::backquote_command = sub {
+        $? = 0;
+        return "Part Start Size Type Flags\n 1: 1 599 0xee 0x00\n";
+    };
+    is(backup_partition_tables($disk),$text{backup_error},'refuse a protective MBR as an fdisk backup');
 }
 {
     no warnings 'redefine';

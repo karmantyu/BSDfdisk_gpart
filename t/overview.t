@@ -14,7 +14,7 @@ sub quote_path { $_[0] }
 sub urlize { $_[0] }
 sub nice_size { "$_[0] bytes" }
 sub html_escape {
-    my $s=shift;
+    my $s=shift // '';
     $s =~ s/</&lt;/g;
     $s =~ s/>/&gt;/g;
     return $s;
@@ -27,6 +27,7 @@ sub text {
 }
 my (@headers,@rows,@calls);
 sub ui_columns_start { @headers = @{$_[0]}; '' }
+sub ui_alert_box { $_[0] }
 sub ui_columns_row { push @rows,$_[0]; '' }
 sub ui_progress { defined $_[0] ? sprintf('bar %.1f',$_[0]) : '' }
 sub mount::list_mounted { (['/boot/efi','/dev/gpt/efi0','msdosfs']) }
@@ -76,6 +77,7 @@ for my $i (1,3..22,2) {
 local *main::_disk_devices=sub { qw(da11 da2) };
 local *main::_disk_geometry=sub { $_[0] eq '/dev/da2' ? (4096,4096000,'Test <SSD>')
                                                        : (512,61991813120,'Kingston') };
+my $read_geom = \&get_detailed_disk_info;
 local *main::get_detailed_disk_info=sub { +{} };
 sub backquote_command {
     my ($cmd)=@_;
@@ -175,5 +177,55 @@ for my $scheme (qw(GPT MBR)) {
         my ($type) = classify_partition_row(entry_part_type=>$item->[0]);
         is($type,$item->[1],"all $scheme types match the menu including $item->[0]");
     }
+}
+{
+    language('en');
+    local *main::ui_table_row = sub { "$_[0] = $_[1]\n" };
+    local *main::has_command = sub { $_[0] eq 'diskinfo' };
+    my $verbose = "\tYes\t# TRIM/UNMAP support\n";
+    my $extra = '';
+    local *main::backquote_command = sub {
+        $? = 0;
+        if ($_[0] eq 'geom disk list da11 2>/dev/null') {
+            return "Geom name: da11\n  Mode: r0w0e0\n  Mediasize: 62000000000 (58G)\n  Sectorsize: 512\n".
+                   "  ident: USB\n  lunid: ID\n  descr: Test <drive>\n  rotationrate: 0\n$extra";
+        }
+        die $_[0] unless $_[0] eq 'diskinfo -v da11 2>/dev/null';
+        $? = 256 unless defined $verbose;
+        return $verbose // "Yes # TRIM/UNMAP support\n";
+    };
+    my $g = $read_geom->('/dev/da11');
+    my $rows = geom_detail_rows('/dev/da11',$g);
+    like($rows,qr{Media Size = 58G.*Sector Size = 512 bytes.*Access Mode = .*Idle <code>r0w0e0</code>.*Media Type = Non-rotating.*Identifier = USB.*LUN ID = ID.*Description = Test &lt;drive&gt;.*TRIM / UNMAP = Supported}s,
+        'balanced GEOM columns with non-rotating USB and escaped description');
+    like(geom_access_mode('r12w1e2'),qr/Read 12, write 1, exclusive 2.*r12w1e2/,'access counters');
+    my $access = geom_access_mode('r3w3e6');
+    unlike($access,qr/<(?:details|summary)\b/,'avoid full-width theme section headers');
+    like($access,qr/title="GEOM counts.*r3w3e6.*<button type="button".*popovertarget="bsd-access-help".*id="bsd-access-help" popover="auto">GEOM counts/s,
+        'explain the open counts on hover and from the inline help button');
+    like(geom_access_style(),qr/width: min\(34em, calc\(100vw - 2rem\)\)/,'bound the help width on narrow screens');
+    like(geom_detail_rows('/dev/da11',{descr=>'Kingston DataTraveler 3.0'}),
+        qr/Media Type = USB flash drive/,'identify DataTraveler even when rotation is unavailable');
+    {
+        local *main::has_command = sub { $_[0] eq 'camcontrol' };
+        local *main::backquote_command = sub {
+            die $_[0] unless $_[0] eq 'camcontrol devlist -v 2>/dev/null';
+            $?=0;
+            return "scbus4 on umass-sim1 bus 0:\n<Drive> at scbus4 target 0 lun 0 (pass1,da11)\n".
+                "scbus5 on mps0 bus 0:\n<SAS> at scbus5 target 1 lun 0 (da1,pass3)\n";
+        };
+        like(geom_detail_rows('/dev/da11',{}),qr/Media Type = USB storage/,'USB bus alone does not prove flash');
+        like(geom_detail_rows('/dev/da11',{rotationrate=>5400}),qr/USB storage \(5400 RPM\)/,'keep USB HDD speed');
+        like(geom_detail_rows('/dev/da1',{}),qr/Media Type = Unknown/,'do not match a prefix or the wrong bus');
+    }
+    like(geom_access_mode('<other>'),qr/Unknown.*&lt;other&gt;/,'unexpected mode is escaped');
+    $verbose = " No # TRIM/UNMAP support\n";
+    like(geom_detail_rows('/dev/da11',{rotationrate=>7200}),qr/7200 RPM.*UNMAP = Unsupported/s,'rotating disk and explicit negative capability');
+    $verbose = undef;
+    like(geom_detail_rows('/dev/da11',{}),qr/Access Mode = Unknown.*Media Type = Unknown.*UNMAP = Unknown/s,'failed probe stays unknown');
+    $extra = "  candelete: 0\n";
+    like(geom_detail_rows('/dev/da11',$read_geom->('/dev/da11')),qr/UNMAP = Unsupported/,'GEOM false is preserved');
+    $extra = "  candelete: true\n";
+    like(geom_detail_rows('/dev/da11',$read_geom->('/dev/da11')),qr/UNMAP = Supported/,'GEOM true is preserved');
 }
 done_testing();

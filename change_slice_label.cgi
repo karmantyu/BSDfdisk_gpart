@@ -7,44 +7,44 @@ no warnings 'redefine';
 no warnings 'uninitialized';
 require './bsdfdisk-lib.pl';
 our ( %in, %text, $module_name );
-&ReadParse();
+read_disk_inputs();
 
 # Validate input parameters to prevent command injection
-$in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ or &error("Invalid device name");
-$in{'device'} !~ /\.\./                or &error("Invalid device name");
-$in{'slice'}  =~ /^\d+$/               or &error("Invalid slice number");
+$in{'device'} =~ /^[a-zA-Z0-9_\/.-]+$/ or disk_error($text{disk_edevice});
+$in{'device'} !~ /\.\./                or disk_error($text{disk_edevice});
+$in{'slice'}  =~ /^\d+$/               or disk_error($text{slice_egone});
 
 # Get the disk and slice
 my @disks = &list_disks_partitions();
 my ($disk) = grep { $_->{'device'} eq $in{'device'} } @disks;
-$disk || &error( $text{'disk_egone'} );
+$disk || disk_error( $text{'disk_egone'} );
 my ($slice) = grep { $_->{'number'} eq $in{'slice'} } @{ $disk->{'slices'} };
-$slice || &error( $text{'slice_egone'} );
+$slice || disk_error( $text{'slice_egone'} );
 
 my $gpt = ($disk->{'scheme'} // '') eq 'GPT';
 my $current_label;
 my $override_state;
 if ($gpt) {
-    my $provider = gpt_label_provider($disk, $slice) or error($text{'slice_label_read'});
+    my $provider = gpt_label_provider($disk, $slice) or disk_error($text{'slice_label_read'});
     $current_label = $provider->{'label'};
     $slice->{'write_uuid'} = $provider->{'rawuuid'};
     if ($in{'override'}) {
         $override_state = label_override_state($disk, $slice, $provider)
-          or error($text{'write_changed'});
+          or disk_error($text{'write_changed'});
     }
 }
 else {
     ($disk->{'scheme'} // '') eq 'MBR' && !$slice->{'scheme'} && !@{ $slice->{'parts'} }
-      or error($text{'slice_label_noglabel'});
+      or disk_error($text{'slice_label_noglabel'});
     $current_label = persistent_geom_label($slice->{'device'});
-    defined $current_label or error($text{'slice_label_noglabel'});
+    defined $current_label or disk_error($text{'slice_label_noglabel'});
 }
 
 # Keep the actual label for display and the stale-form check on save.
 my $suggest_name = $gpt && !length($current_label);
 my $new_label = $suggest_name ? disk_name($slice->{'device'}) : $current_label;
 
-&ui_print_header( $slice->{'desc'}, $text{'slice_label_title'}, "" );
+&ui_print_header( html_escape($slice->{'desc'}), $text{'slice_label_title'}, "", "intro");
 
 if ($override_state) {
     print ui_alert_box($text{'label_override_risk'}, 'warning');

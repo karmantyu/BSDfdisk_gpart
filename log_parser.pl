@@ -9,6 +9,7 @@ sub parse_webmin_log
 {
 my ($user, $script, $action, $type, $object, $p) = @_;
 my $key = 'log_'.$action.'_'.$type;
+$key =~ tr/-/_/;
 $key = 'action_'.$action.'_'.$type if $action =~ /^(create|delete|modify)$/;
 $key = 'action_create_fs' if $action eq 'newfs';
 $key = 'action_check_fs' if $action eq 'fsck';

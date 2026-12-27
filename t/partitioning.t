@@ -193,13 +193,15 @@ is(_fdisk_type_code('a5'),165,'FreeBSD tag');
 is(_fdisk_type_code('165'),165,'unambiguous decimal compatibility');
 is(_fdisk_summary("Part Start Size Type Flags\n 1: 5 995 0x07 0x00\n", {blocks=>1000})->[0]{type},
     '7','normalize padded tags for Webmin');
-for my $bad ('junk',' 2: 601 399 0xee 0x00',' 2: 600 400 0x83 0x00',
+for my $bad ('junk',' 2: 601 399 0xee 0x00',' 2: 601 399 0x83 0x01',' 2: 600 400 0x83 0x00',
              ' 1: 601 399 0x83 0x00',' 2: 601 400 0x83 0x00') {
     ok(!_fdisk_summary("$summary$bad\n",{blocks=>1000}), "reject unsafe summary row $bad");
 }
 $summary_error = 1;
 my ($unreadable) = list_disks_partitions();
 ok(!$unreadable->{scheme} && !@{$unreadable->{slices}}, 'ignore output after fdisk read failure');
+ok($unreadable->{corrupt}, 'failed fdisk read is distinct from an empty disk');
+is_deeply(slice_free_ranges($unreadable), [], 'never offer space after a failed fdisk read');
 $summary_error = 0;
 is($s->{'blocks'},600,'fdisk summary reports length');
 is_deeply([map { [@{$_}{qw(letter startblock blocks size)}] } @{$s->{'parts'}}],
